@@ -1,0 +1,682 @@
+#include "nfs_client.h"
+#include <ESP8266WiFi.h>
+#include <cstring>
+
+// SunRPC / Portmapper / Mount / NFSv3 Constants (RFC 1813 / RFC 1833 / RFC 5531)
+constexpr uint32_t RPC_VERSION      = 2;
+constexpr uint32_t RPC_CALL         = 0;
+constexpr uint32_t RPC_REPLY        = 1;
+constexpr uint32_t MSG_ACCEPTED     = 0;
+constexpr uint32_t SUCCESS          = 0;
+constexpr uint32_t AUTH_NULL        = 0;
+constexpr uint32_t AUTH_UNIX        = 1;
+
+constexpr uint16_t PMAP_PORT        = 111;
+constexpr uint32_t PMAP_PROG        = 100000;
+constexpr uint32_t PMAP_VERS        = 2;
+constexpr uint32_t PMAPPROC_GETPORT = 3;
+constexpr uint32_t IPPROTO_UDP      = 17;
+
+constexpr uint32_t MOUNT_PROG       = 100005;
+constexpr uint32_t MOUNT_VERS       = 3;
+constexpr uint32_t MOUNTPROC3_MNT   = 1;
+
+constexpr uint32_t NFS_PROG         = 100003;
+constexpr uint32_t NFS_VERS         = 3;
+constexpr uint32_t NFSPROC3_LOOKUP  = 3;
+constexpr uint32_t NFSPROC3_READ    = 6;
+constexpr uint32_t NFSPROC3_WRITE   = 7;
+constexpr uint32_t NFSPROC3_CREATE  = 8;
+constexpr uint32_t NFSPROC3_READDIR = 16;
+
+constexpr uint32_t NFS3_OK          = 0;
+constexpr uint32_t FILE_SYNC        = 2;
+constexpr uint32_t CREATE_UNCHECKED = 0;
+
+constexpr uint32_t RPC_TIMEOUT_MS   = 1500;
+constexpr uint8_t  RPC_MAX_RETRIES  = 4;
+
+namespace {
+
+class XdrWriter {
+public:
+    XdrWriter(uint8_t* buf, size_t cap) : buf_(buf), cap_(cap), pos_(0), overflow_(false) {}
+
+    void putU32(uint32_t v) {
+        if (pos_ + 4 > cap_) { overflow_ = true; return; }
+        buf_[pos_++] = (v >> 24) & 0xFF;
+        buf_[pos_++] = (v >> 16) & 0xFF;
+        buf_[pos_++] = (v >> 8) & 0xFF;
+        buf_[pos_++] = v & 0xFF;
+    }
+
+    void putU64(uint64_t v) {
+        putU32(static_cast<uint32_t>(v >> 32));
+        putU32(static_cast<uint32_t>(v & 0xFFFFFFFFULL));
+    }
+
+    void putOpaque(const uint8_t* data, uint32_t len) {
+        putU32(len);
+        uint32_t pad = (4 - (len & 3)) & 3;
+        if (pos_ + len + pad > cap_) { overflow_ = true; return; }
+        if (len > 0 && data != nullptr) {
+            memcpy(buf_ + pos_, data, len);
+            pos_ += len;
+        }
+        for (uint32_t i = 0; i < pad; ++i) buf_[pos_++] = 0;
+    }
+
+    void putRawFixed(const uint8_t* data, uint32_t len) {
+        if (pos_ + len > cap_) { overflow_ = true; return; }
+        memcpy(buf_ + pos_, data, len);
+        pos_ += len;
+    }
+
+    void putString(const char* str) {
+        uint32_t len = str ? static_cast<uint32_t>(strlen(str)) : 0;
+        putOpaque(reinterpret_cast<const uint8_t*>(str), len);
+    }
+
+    void putRpcHeader(uint32_t xid, uint32_t prog, uint32_t vers, uint32_t proc) {
+        putU32(xid);
+        putU32(RPC_CALL);
+        putU32(RPC_VERSION);
+        putU32(prog);
+        putU32(vers);
+        putU32(proc);
+
+        // AUTH_UNIX credential (uid=0, gid=0, machine="c1581")
+        putU32(AUTH_UNIX);
+        uint8_t authBody[32];
+        XdrWriter auth(authBody, sizeof(authBody));
+        auth.putU32(0);          // stamp
+        auth.putString("c1581"); // machinename
+        auth.putU32(0);          // uid
+        auth.putU32(0);          // gid
+        auth.putU32(0);          // auxiliary gids count
+        putOpaque(authBody, auth.size());
+
+        // AUTH_NULL verifier
+        putU32(AUTH_NULL);
+        putU32(0);
+    }
+
+    // Minimal sattr3 for NFSPROC3_CREATE (mode = 0664, all other fields unset)
+    void putCreateSattr3(uint32_t mode) {
+        putU32(1); putU32(mode); // set_mode = TRUE
+        putU32(0);               // set_uid = FALSE
+        putU32(0);               // set_gid = FALSE
+        putU32(0);               // set_size = FALSE
+        putU32(0);               // set_atime = DONT_CHANGE
+        putU32(0);               // set_mtime = DONT_CHANGE
+    }
+
+    size_t size() const { return pos_; }
+    bool ok() const { return !overflow_; }
+
+private:
+    uint8_t* buf_;
+    size_t cap_;
+    size_t pos_;
+    bool overflow_;
+};
+
+class XdrReader {
+public:
+    XdrReader(const uint8_t* buf, size_t len) : buf_(buf), len_(len), pos_(0), err_(false) {}
+
+    uint32_t getU32() {
+        if (pos_ + 4 > len_) { err_ = true; return 0; }
+        uint32_t v = (static_cast<uint32_t>(buf_[pos_]) << 24) |
+                     (static_cast<uint32_t>(buf_[pos_ + 1]) << 16) |
+                     (static_cast<uint32_t>(buf_[pos_ + 2]) << 8) |
+                     static_cast<uint32_t>(buf_[pos_ + 3]);
+        pos_ += 4;
+        return v;
+    }
+
+    uint64_t getU64() {
+        uint64_t hi = getU32();
+        uint64_t lo = getU32();
+        return (hi << 32) | lo;
+    }
+
+    bool skip(size_t bytes) {
+        if (pos_ + bytes > len_) { err_ = true; return false; }
+        pos_ += bytes;
+        return true;
+    }
+
+    bool getFixed(uint8_t* out, size_t bytes) {
+        if (pos_ + bytes > len_) { err_ = true; return false; }
+        memcpy(out, buf_ + pos_, bytes);
+        pos_ += bytes;
+        return true;
+    }
+
+    bool getFileHandle(NfsFileHandle& fh) {
+        uint32_t fhLen = getU32();
+        if (err_ || fhLen > NFS3_FHSIZE) { err_ = true; return false; }
+        uint32_t pad = (4 - (fhLen & 3)) & 3;
+        if (pos_ + fhLen + pad > len_) { err_ = true; return false; }
+        fh.len = fhLen;
+        memcpy(fh.data, buf_ + pos_, fhLen);
+        pos_ += fhLen + pad;
+        return true;
+    }
+
+    bool getString(char* out, size_t outCap) {
+        uint32_t sLen = getU32();
+        uint32_t pad = (4 - (sLen & 3)) & 3;
+        if (err_ || pos_ + sLen + pad > len_) { err_ = true; return false; }
+        size_t copyLen = (sLen < (outCap - 1)) ? sLen : (outCap - 1);
+        memcpy(out, buf_ + pos_, copyLen);
+        out[copyLen] = '\0';
+        pos_ += sLen + pad;
+        return true;
+    }
+
+    bool skipPostOpAttr() {
+        uint32_t present = getU32();
+        if (err_) return false;
+        if (present == 1) {
+            return skip(84); // RFC 1813 fattr3 is fixed 84 bytes
+        }
+        return true;
+    }
+
+    bool skipPostOpFh3() {
+        uint32_t present = getU32();
+        if (err_) return false;
+        if (present == 1) {
+            NfsFileHandle tmp;
+            return getFileHandle(tmp);
+        }
+        return true;
+    }
+
+    bool skipWccData() {
+        uint32_t prePresent = getU32();
+        if (err_) return false;
+        if (prePresent == 1) {
+            if (!skip(24)) return false; // pre_op_attr: size(8) + mtime(8) + ctime(8)
+        }
+        return skipPostOpAttr();
+    }
+
+    const uint8_t* currentPtr() const { return buf_ + pos_; }
+    size_t remaining() const { return (pos_ <= len_) ? (len_ - pos_) : 0; }
+    bool ok() const { return !err_; }
+
+private:
+    const uint8_t* buf_;
+    size_t len_;
+    size_t pos_;
+    bool err_;
+};
+
+} // namespace
+
+NfsClient::NfsClient(KernelReactor& reactor) : reactor_(reactor) {}
+
+bool NfsClient::hasD81Extension(const char* name) {
+    if (!name) return false;
+    size_t len = strlen(name);
+    if (len < 4) return false;
+    const char* ext = name + len - 4;
+    return (strcasecmp(ext, ".d81") == 0);
+}
+
+void NfsClient::begin(const char* serverHost, const char* exportPath, const char* imageName) {
+    strncpy(serverHost_, serverHost, sizeof(serverHost_) - 1);
+    strncpy(exportPath_, exportPath, sizeof(exportPath_) - 1);
+    strncpy(imageName_, imageName, sizeof(imageName_) - 1);
+
+    mountPort_ = 0;
+    nfsPort_ = 0;
+    exportFh_.clear();
+    imageFh_.clear();
+
+    if (!WiFi.hostByName(serverHost_, serverIp_)) {
+        state_ = NfsState::ERROR;
+        reactor_.postEvent(EventType::NFS_ERROR, 1);
+        return;
+    }
+
+    udp_.close();
+    if (!udp_.listen(0)) {
+        state_ = NfsState::ERROR;
+        reactor_.postEvent(EventType::NFS_ERROR, 2);
+        return;
+    }
+
+    udp_.onPacket([this](AsyncUDPPacket& packet) {
+        this->onPacketReceived(packet);
+    });
+
+    retryCount_ = 0;
+    state_ = NfsState::RESOLVING_MOUNT_PORT;
+    sendPortmapGetPort(MOUNT_PROG, MOUNT_VERS);
+}
+
+bool NfsClient::selectImage(const char* imageName) {
+    if (exportFh_.len == 0 || nfsPort_ == 0) return false;
+    strncpy(imageName_, imageName, sizeof(imageName_) - 1);
+    imageFh_.clear();
+    retryCount_ = 0;
+    state_ = NfsState::LOOKING_UP_IMAGE;
+    sendLookupRequest();
+    return true;
+}
+
+bool NfsClient::createImageAsync(const char* imageName) {
+    if (exportFh_.len == 0 || nfsPort_ == 0) return false;
+    strncpy(imageName_, imageName, sizeof(imageName_) - 1);
+    imageFh_.clear();
+    retryCount_ = 0;
+    state_ = NfsState::CREATING_IMAGE;
+    sendCreateRequest();
+    return true;
+}
+
+bool NfsClient::readDirAsync(uint64_t cookie) {
+    if (exportFh_.len == 0 || nfsPort_ == 0) return false;
+    activeDirCookie_ = cookie;
+    if (cookie == 0) {
+        memset(dirCookieVerf_, 0, sizeof(dirCookieVerf_));
+    }
+    dirEntryCount_ = 0;
+    dirEof_ = true;
+    retryCount_ = 0;
+    state_ = NfsState::READING_DIR;
+    sendReadDirRequest(cookie);
+    return true;
+}
+
+bool NfsClient::readAsync(uint32_t fileOffset, uint32_t length, uint8_t* destBuffer) {
+    if (state_ != NfsState::READY || imageFh_.len == 0 || destBuffer == nullptr) {
+        return false;
+    }
+    activeOffset_ = fileOffset;
+    activeLength_ = length;
+    activeReadBuf_ = destBuffer;
+    retryCount_ = 0;
+    state_ = NfsState::READING_BLOCK;
+    sendReadRequest();
+    return true;
+}
+
+bool NfsClient::writeAsync(uint32_t fileOffset, uint32_t length, const uint8_t* srcBuffer) {
+    if (state_ != NfsState::READY || imageFh_.len == 0 || srcBuffer == nullptr) {
+        return false;
+    }
+    activeOffset_ = fileOffset;
+    activeLength_ = length;
+    activeWriteBuf_ = srcBuffer;
+    retryCount_ = 0;
+    state_ = NfsState::WRITING_BLOCK;
+    sendWriteRequest();
+    return true;
+}
+
+void NfsClient::tick() {
+    if (state_ == NfsState::UNINITIALIZED || state_ == NfsState::READY || state_ == NfsState::ERROR) {
+        return;
+    }
+
+    uint32_t now = millis();
+    if ((now - lastTxMs_) >= RPC_TIMEOUT_MS) {
+        if (retryCount_ >= RPC_MAX_RETRIES) {
+            state_ = NfsState::ERROR;
+            reactor_.postEvent(EventType::NFS_ERROR, 0xFF);
+            return;
+        }
+        retryCount_++;
+        uint16_t targetPort = (state_ == NfsState::RESOLVING_MOUNT_PORT ||
+                               state_ == NfsState::RESOLVING_NFS_PORT)
+                                  ? PMAP_PORT
+                                  : (state_ == NfsState::MOUNTING_EXPORT ? mountPort_ : nfsPort_);
+        if (lastTxLen_ > 0 && targetPort > 0) {
+            udp_.writeTo(lastTxPacket_, lastTxLen_, serverIp_, targetPort);
+            lastTxMs_ = now;
+        }
+    }
+}
+
+void NfsClient::transmitPacket(uint16_t port, const uint8_t* data, size_t len) {
+    if (len > sizeof(lastTxPacket_)) return;
+    memcpy(lastTxPacket_, data, len);
+    lastTxLen_ = len;
+    lastTxMs_ = millis();
+    udp_.writeTo(lastTxPacket_, lastTxLen_, serverIp_, port);
+}
+
+void NfsClient::sendPortmapGetPort(uint32_t program, uint32_t version) {
+    uint8_t pkt[128];
+    XdrWriter w(pkt, sizeof(pkt));
+    pendingXid_ = nextXid_++;
+    w.putRpcHeader(pendingXid_, PMAP_PROG, PMAP_VERS, PMAPPROC_GETPORT);
+    w.putU32(program);
+    w.putU32(version);
+    w.putU32(IPPROTO_UDP);
+    w.putU32(0);
+    if (w.ok()) transmitPacket(PMAP_PORT, pkt, w.size());
+}
+
+void NfsClient::sendMountRequest() {
+    uint8_t pkt[256];
+    XdrWriter w(pkt, sizeof(pkt));
+    pendingXid_ = nextXid_++;
+    w.putRpcHeader(pendingXid_, MOUNT_PROG, MOUNT_VERS, MOUNTPROC3_MNT);
+    w.putString(exportPath_);
+    if (w.ok()) transmitPacket(mountPort_, pkt, w.size());
+}
+
+void NfsClient::sendLookupRequest() {
+    uint8_t pkt[256];
+    XdrWriter w(pkt, sizeof(pkt));
+    pendingXid_ = nextXid_++;
+    w.putRpcHeader(pendingXid_, NFS_PROG, NFS_VERS, NFSPROC3_LOOKUP);
+    w.putOpaque(exportFh_.data, exportFh_.len);
+    w.putString(imageName_);
+    if (w.ok()) transmitPacket(nfsPort_, pkt, w.size());
+}
+
+void NfsClient::sendCreateRequest() {
+    uint8_t pkt[320];
+    XdrWriter w(pkt, sizeof(pkt));
+    pendingXid_ = nextXid_++;
+    w.putRpcHeader(pendingXid_, NFS_PROG, NFS_VERS, NFSPROC3_CREATE);
+    w.putOpaque(exportFh_.data, exportFh_.len);
+    w.putString(imageName_);
+    w.putU32(CREATE_UNCHECKED);
+    w.putCreateSattr3(0664);
+    if (w.ok()) transmitPacket(nfsPort_, pkt, w.size());
+}
+
+void NfsClient::sendReadDirRequest(uint64_t cookie) {
+    uint8_t pkt[256];
+    XdrWriter w(pkt, sizeof(pkt));
+    pendingXid_ = nextXid_++;
+    w.putRpcHeader(pendingXid_, NFS_PROG, NFS_VERS, NFSPROC3_READDIR);
+    w.putOpaque(exportFh_.data, exportFh_.len);
+    w.putU64(cookie);
+    w.putRawFixed(dirCookieVerf_, 8); // cookieverf3 (8 bytes)
+    w.putU32(1024);                   // dircount max bytes
+    if (w.ok()) transmitPacket(nfsPort_, pkt, w.size());
+}
+
+void NfsClient::sendReadRequest() {
+    uint8_t pkt[256];
+    XdrWriter w(pkt, sizeof(pkt));
+    pendingXid_ = nextXid_++;
+    w.putRpcHeader(pendingXid_, NFS_PROG, NFS_VERS, NFSPROC3_READ);
+    w.putOpaque(imageFh_.data, imageFh_.len);
+    w.putU64(static_cast<uint64_t>(activeOffset_));
+    w.putU32(activeLength_);
+    if (w.ok()) transmitPacket(nfsPort_, pkt, w.size());
+}
+
+void NfsClient::sendWriteRequest() {
+    uint8_t pkt[NFS_MAX_TX_PACKET];
+    XdrWriter w(pkt, sizeof(pkt));
+    pendingXid_ = nextXid_++;
+    w.putRpcHeader(pendingXid_, NFS_PROG, NFS_VERS, NFSPROC3_WRITE);
+    w.putOpaque(imageFh_.data, imageFh_.len);
+    w.putU64(static_cast<uint64_t>(activeOffset_));
+    w.putU32(activeLength_);
+    w.putU32(FILE_SYNC);
+    w.putOpaque(activeWriteBuf_, activeLength_);
+    if (w.ok()) transmitPacket(nfsPort_, pkt, w.size());
+}
+
+void NfsClient::onPacketReceived(AsyncUDPPacket& packet) {
+    XdrReader r(packet.data(), packet.length());
+    uint32_t xid = r.getU32();
+    uint32_t msgType = r.getU32();
+    if (!r.ok() || xid != pendingXid_ || msgType != RPC_REPLY) return;
+
+    uint32_t replyStat = r.getU32();
+    if (replyStat != MSG_ACCEPTED) {
+        state_ = NfsState::ERROR;
+        reactor_.postEvent(EventType::NFS_ERROR, 10);
+        return;
+    }
+
+    r.getU32(); // verf flavor
+    uint32_t verfLen = r.getU32();
+    r.skip((verfLen + 3) & ~3U);
+
+    uint32_t acceptStat = r.getU32();
+    if (!r.ok() || acceptStat != SUCCESS) {
+        state_ = NfsState::ERROR;
+        reactor_.postEvent(EventType::NFS_ERROR, 11);
+        return;
+    }
+
+    const uint8_t* body = r.currentPtr();
+    size_t bodyLen = r.remaining();
+
+    switch (state_) {
+        case NfsState::RESOLVING_MOUNT_PORT:
+        case NfsState::RESOLVING_NFS_PORT:
+            handlePortmapReply(body, bodyLen);
+            break;
+        case NfsState::MOUNTING_EXPORT:
+            handleMountReply(body, bodyLen);
+            break;
+        case NfsState::LOOKING_UP_IMAGE:
+            handleLookupReply(body, bodyLen);
+            break;
+        case NfsState::CREATING_IMAGE:
+            handleCreateReply(body, bodyLen);
+            break;
+        case NfsState::READING_DIR:
+            handleReadDirReply(body, bodyLen);
+            break;
+        case NfsState::READING_BLOCK:
+            handleReadReply(body, bodyLen);
+            break;
+        case NfsState::WRITING_BLOCK:
+            handleWriteReply(body, bodyLen);
+            break;
+        default:
+            break;
+    }
+}
+
+void NfsClient::handlePortmapReply(const uint8_t* payload, size_t len) {
+    XdrReader r(payload, len);
+    uint32_t port = r.getU32();
+    if (!r.ok() || port == 0) {
+        state_ = NfsState::ERROR;
+        reactor_.postEvent(EventType::NFS_ERROR, 20);
+        return;
+    }
+
+    retryCount_ = 0;
+    if (state_ == NfsState::RESOLVING_MOUNT_PORT) {
+        mountPort_ = static_cast<uint16_t>(port);
+        state_ = NfsState::RESOLVING_NFS_PORT;
+        sendPortmapGetPort(NFS_PROG, NFS_VERS);
+    } else {
+        nfsPort_ = static_cast<uint16_t>(port);
+        state_ = NfsState::MOUNTING_EXPORT;
+        sendMountRequest();
+    }
+}
+
+void NfsClient::handleMountReply(const uint8_t* payload, size_t len) {
+    XdrReader r(payload, len);
+    uint32_t status = r.getU32();
+    if (!r.ok() || status != NFS3_OK || !r.getFileHandle(exportFh_)) {
+        state_ = NfsState::ERROR;
+        reactor_.postEvent(EventType::NFS_ERROR, static_cast<uint16_t>(status));
+        return;
+    }
+
+    retryCount_ = 0;
+    if (imageName_[0] != '\0') {
+        state_ = NfsState::LOOKING_UP_IMAGE;
+        sendLookupRequest();
+    } else {
+        state_ = NfsState::READY;
+        reactor_.postEvent(EventType::NFS_MOUNTED, 0);
+    }
+}
+
+void NfsClient::handleLookupReply(const uint8_t* payload, size_t len) {
+    XdrReader r(payload, len);
+    uint32_t status = r.getU32();
+    if (!r.ok() || status != NFS3_OK || !r.getFileHandle(imageFh_)) {
+        state_ = NfsState::READY; // Export stays mounted so user can browse/create
+        reactor_.postEvent(EventType::NFS_ERROR, static_cast<uint16_t>(status));
+        return;
+    }
+
+    retryCount_ = 0;
+    state_ = NfsState::READY;
+    reactor_.postEvent(EventType::NFS_MOUNTED, 1);
+}
+
+void NfsClient::handleCreateReply(const uint8_t* payload, size_t len) {
+    XdrReader r(payload, len);
+    uint32_t status = r.getU32();
+    if (!r.ok() || status != NFS3_OK) {
+        state_ = NfsState::READY;
+        reactor_.postEvent(EventType::NFS_ERROR, static_cast<uint16_t>(status));
+        return;
+    }
+
+    // CREATE3resok: post_op_fh3 obj, post_op_attr obj_attributes, wcc_data dir_wcc
+    uint32_t fhPresent = r.getU32();
+    if (fhPresent == 1) {
+        if (!r.getFileHandle(imageFh_)) {
+            state_ = NfsState::ERROR;
+            reactor_.postEvent(EventType::NFS_ERROR, 31);
+            return;
+        }
+    } else {
+        // Rare server behavior: fall back to explicit LOOKUP
+        retryCount_ = 0;
+        state_ = NfsState::LOOKING_UP_IMAGE;
+        sendLookupRequest();
+        return;
+    }
+
+    retryCount_ = 0;
+    state_ = NfsState::READY;
+    reactor_.postEvent(EventType::NFS_IMAGE_CREATED, 1);
+}
+
+void NfsClient::handleReadDirReply(const uint8_t* payload, size_t len) {
+    XdrReader r(payload, len);
+    uint32_t status = r.getU32();
+    if (!r.ok() || status != NFS3_OK) {
+        state_ = NfsState::READY;
+        reactor_.postEvent(EventType::NFS_ERROR, static_cast<uint16_t>(status));
+        return;
+    }
+
+    // READDIR3resok: post_op_attr dir_attributes, cookieverf3 (8 bytes), dirlist3 reply
+    if (!r.skipPostOpAttr() || !r.getFixed(dirCookieVerf_, 8)) {
+        state_ = NfsState::ERROR;
+        reactor_.postEvent(EventType::NFS_ERROR, 40);
+        return;
+    }
+
+    dirEntryCount_ = 0;
+    while (r.ok()) {
+        uint32_t valueFollows = r.getU32();
+        if (valueFollows == 0) {
+            break;
+        }
+        r.getU64(); // fileid3 (8 bytes)
+        char entryName[48];
+        if (!r.getString(entryName, sizeof(entryName))) {
+            break;
+        }
+        uint64_t cookie = r.getU64();
+        nextDirCookie_ = cookie;
+
+        // Filter out "." and ".." and collect directory entries
+        if (strcmp(entryName, ".") != 0 && strcmp(entryName, "..") != 0) {
+            if (dirEntryCount_ < NFS_MAX_DIR_ENTRIES) {
+                strncpy(dirEntries_[dirEntryCount_].name, entryName, sizeof(dirEntries_[0].name) - 1);
+                dirEntries_[dirEntryCount_].name[sizeof(dirEntries_[0].name) - 1] = '\0';
+                dirEntries_[dirEntryCount_].isD81 = hasD81Extension(entryName);
+                dirEntryCount_++;
+            }
+        }
+    }
+
+    uint32_t eofFlag = r.getU32();
+    dirEof_ = (eofFlag != 0);
+
+    retryCount_ = 0;
+    state_ = NfsState::READY;
+    reactor_.postEvent(EventType::NFS_DIR_LISTED, dirEntryCount_);
+}
+
+void NfsClient::handleReadReply(const uint8_t* payload, size_t len) {
+    XdrReader r(payload, len);
+    uint32_t status = r.getU32();
+    if (!r.ok() || status != NFS3_OK) {
+        state_ = NfsState::READY;
+        reactor_.postEvent(EventType::NFS_ERROR, static_cast<uint16_t>(status));
+        return;
+    }
+
+    if (!r.skipPostOpAttr()) {
+        state_ = NfsState::ERROR;
+        reactor_.postEvent(EventType::NFS_ERROR, 30);
+        return;
+    }
+
+    uint32_t count = r.getU32();
+    r.getU32(); // eof flag
+    uint32_t dataLen = r.getU32();
+    if (!r.ok() || r.remaining() < dataLen || activeReadBuf_ == nullptr) {
+        state_ = NfsState::ERROR;
+        reactor_.postEvent(EventType::NFS_ERROR, 31);
+        return;
+    }
+
+    uint32_t copyBytes = (dataLen < activeLength_) ? dataLen : activeLength_;
+    memcpy(activeReadBuf_, r.currentPtr(), copyBytes);
+    if (copyBytes < activeLength_) {
+        memset(activeReadBuf_ + copyBytes, 0, activeLength_ - copyBytes);
+    }
+
+    state_ = NfsState::READY;
+    reactor_.postEvent(EventType::NFS_SECTOR_READY, static_cast<uint16_t>(count));
+}
+
+void NfsClient::handleWriteReply(const uint8_t* payload, size_t len) {
+    XdrReader r(payload, len);
+    uint32_t status = r.getU32();
+    if (!r.ok() || status != NFS3_OK) {
+        state_ = NfsState::READY;
+        reactor_.postEvent(EventType::NFS_ERROR, static_cast<uint16_t>(status));
+        return;
+    }
+
+    if (!r.skipWccData()) {
+        state_ = NfsState::ERROR;
+        reactor_.postEvent(EventType::NFS_ERROR, 32);
+        return;
+    }
+
+    uint32_t writtenCount = r.getU32();
+    r.getU32(); // committed (FILE_SYNC)
+    r.skip(8);  // writeverf3 (8 bytes)
+
+    if (!r.ok() || writtenCount < activeLength_) {
+        state_ = NfsState::ERROR;
+        reactor_.postEvent(EventType::NFS_ERROR, 33);
+        return;
+    }
+
+    state_ = NfsState::READY;
+    reactor_.postEvent(EventType::NFS_SECTOR_WRITTEN, static_cast<uint16_t>(writtenCount));
+}

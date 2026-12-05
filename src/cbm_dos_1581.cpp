@@ -1,0 +1,1026 @@
+#include "cbm_dos_1581.h"
+#include <string.h>
+#include <stdio.h>
+#include <ctype.h>
+
+CbmDos1581::CbmDos1581()
+    : _storage(nullptr),
+      _state(DosOpState::IDLE),
+      _sysMounted(false),
+      _bam1Dirty(false),
+      _bam2Dirty(false),
+      _workIdx(0),
+      _workLen(0),
+      _curTrack(0),
+      _curSector(0),
+      _nextTrack(0),
+      _nextSector(0),
+      _blocksWritten(0),
+      _eofReached(false),
+      _scratchedCount(0),
+      _dirModified(false),
+      _errCode(73),
+      _errTrack(0),
+      _errSector(0) {
+    memset(_secHeader, 0, sizeof(_secHeader));
+    memset(_secBam1, 0, sizeof(_secBam1));
+    memset(_secBam2, 0, sizeof(_secBam2));
+    memset(_workBuf, 0, sizeof(_workBuf));
+    memset(&_parsedName, 0, sizeof(_parsedName));
+    memset(&_activeEntry, 0, sizeof(_activeEntry));
+    memset(_targetPattern, 0, sizeof(_targetPattern));
+    memset(_renameNewName, 0, sizeof(_renameNewName));
+    memset(_formatDiskName, 0, sizeof(_formatDiskName));
+    memset(_formatDiskId, 0, sizeof(_formatDiskId));
+    snprintf(_statusStr, sizeof(_statusStr), "73,CBM DOS V10 1581 NFS,00,00\r");
+}
+
+void CbmDos1581::attachStorage(ISectorStorage* storage) {
+    _storage = storage;
+}
+
+void CbmDos1581::setError(uint8_t code, uint8_t track, uint8_t sector) {
+    _errCode = code;
+    _errTrack = track;
+    _errSector = sector;
+    if (code != 0 && code != 1 && code != 73) {
+        _state = DosOpState::ERROR_STATE;
+    }
+}
+
+const char* CbmDos1581::getStatusString() {
+    const char* msg = "OK";
+    switch (_errCode) {
+        case 0:  msg = "OK"; break;
+        case 1:  msg = "FILES SCRATCHED"; break;
+        case 20: msg = "READ ERROR"; break;
+        case 25: msg = "WRITE ERROR"; break;
+        case 30: msg = "SYNTAX ERROR"; break;
+        case 33: msg = "SYNTAX ERROR"; break;
+        case 34: msg = "SYNTAX ERROR"; break;
+        case 60: msg = "WRITE FILE OPEN"; break;
+        case 61: msg = "FILE NOT OPEN"; break;
+        case 62: msg = "FILE NOT FOUND"; break;
+        case 63: msg = "FILE EXISTS"; break;
+        case 64: msg = "FILE TYPE MISMATCH"; break;
+        case 70: msg = "NO CHANNEL"; break;
+        case 71: msg = "DIR ERROR"; break;
+        case 72: msg = "DISK FULL"; break;
+        case 73: msg = "CBM DOS V10 1581 NFS"; break;
+        case 74: msg = "DRIVE NOT READY"; break;
+        default: msg = "DOS ERROR"; break;
+    }
+    snprintf(_statusStr, sizeof(_statusStr), "%02u,%s,%02u,%02u\r",
+             _errCode, msg, _errTrack, _errSector);
+    return _statusStr;
+}
+
+bool CbmDos1581::beginMountSystemTrack() {
+    if (!_storage) return false;
+    _sysMounted = false;
+    _bam1Dirty = false;
+    _bam2Dirty = false;
+    _state = DosOpState::MOUNT_READ_HEADER;
+    return _storage->requestSectorRead(40, 0);
+}
+
+void CbmDos1581::parseFilename(const char* raw, CbmParsedFilename& out) {
+    memset(&out, 0, sizeof(out));
+    out.type = CbmFileType::PRG;
+
+    if (!raw || raw[0] == '\0') {
+        setError(34);
+        return;
+    }
+
+    const char* p = raw;
+    if (*p == '@') {
+        out.replace = true;
+        p++;
+    }
+    if (*p == '0' && *(p + 1) == ':') {
+        p += 2;
+    } else if (*p == ':') {
+        p++;
+    }
+
+    if (*p == '$') {
+        out.isDirectory = true;
+        p++;
+        if (*p == '0' && *(p + 1) == ':') p += 2;
+        else if (*p == ':') p++;
+    }
+
+    uint8_t idx = 0;
+    while (*p != '\0' && *p != ',' && idx < 16) {
+        if (*p == '*' || *p == '?') {
+            out.hasWildcard = true;
+        }
+        out.name[idx++] = *p++;
+    }
+    out.name[idx] = '\0';
+    out.nameLen = idx;
+
+    if (out.isDirectory && idx == 0) {
+        strcpy(out.name, "*");
+        out.nameLen = 1;
+        out.hasWildcard = true;
+    }
+
+    if (*p == ',') {
+        p++;
+        char t = toupper((unsigned char)*p);
+        if (t == 'P') out.type = CbmFileType::PRG;
+        else if (t == 'S') out.type = CbmFileType::SEQ;
+        else if (t == 'U') out.type = CbmFileType::USR;
+        else if (t == 'D') out.type = CbmFileType::DEL;
+        else if (t == 'L') out.type = CbmFileType::REL;
+    }
+}
+
+bool CbmDos1581::matchWildcard(const char* pattern, const char* candidate) {
+    while (*pattern && *candidate) {
+        if (*pattern == '*') return true;
+        if (*pattern != '?' && *pattern != *candidate) return false;
+        pattern++;
+        candidate++;
+    }
+    if (*pattern == '*') return true;
+    return (*pattern == '\0' && *candidate == '\0');
+}
+
+void CbmDos1581::extractPetsciiName(const uint8_t* raw16, char* out17) {
+    uint8_t len = 16;
+    while (len > 0 && raw16[len - 1] == 0xA0) {
+        len--;
+    }
+    memcpy(out17, raw16, len);
+    out17[len] = '\0';
+}
+
+void CbmDos1581::writePetsciiName(const char* inName, uint8_t* out16) {
+    memset(out16, 0xA0, 16);
+    size_t len = strlen(inName);
+    if (len > 16) len = 16;
+    memcpy(out16, inName, len);
+}
+
+bool CbmDos1581::isBlockFree(uint8_t track, uint8_t sector) const {
+    if (track < 1 || track > 80 || sector >= 40) return false;
+    const uint8_t* bam = (track <= 40) ? _secBam1 : _secBam2;
+    uint8_t relTrack = (track <= 40) ? (track - 1) : (track - 41);
+    uint16_t offset = 0x10 + (relTrack * 6);
+    uint8_t byteIdx = 1 + (sector / 8);
+    uint8_t bitMask = (1U << (sector % 8));
+    return (bam[offset + byteIdx] & bitMask) != 0;
+}
+
+void CbmDos1581::setBlockAllocated(uint8_t track, uint8_t sector, bool allocated) {
+    if (track < 1 || track > 80 || sector >= 40) return;
+    uint8_t* bam = (track <= 40) ? _secBam1 : _secBam2;
+    uint8_t relTrack = (track <= 40) ? (track - 1) : (track - 41);
+    uint16_t offset = 0x10 + (relTrack * 6);
+    uint8_t byteIdx = 1 + (sector / 8);
+    uint8_t bitMask = (1U << (sector % 8));
+
+    bool currentlyFree = (bam[offset + byteIdx] & bitMask) != 0;
+    if (allocated && currentlyFree) {
+        bam[offset + byteIdx] &= ~bitMask;
+        if (bam[offset] > 0) bam[offset]--;
+        if (track <= 40) _bam1Dirty = true;
+        else _bam2Dirty = true;
+    } else if (!allocated && !currentlyFree) {
+        bam[offset + byteIdx] |= bitMask;
+        if (bam[offset] < 40) bam[offset]++;
+        if (track <= 40) _bam1Dirty = true;
+        else _bam2Dirty = true;
+    }
+}
+
+void CbmDos1581::resetAllBamFree() {
+    for (uint8_t t = 1; t <= 80; ++t) {
+        uint8_t* bam = (t <= 40) ? _secBam1 : _secBam2;
+        uint8_t relTrack = (t <= 40) ? (t - 1) : (t - 41);
+        uint16_t offset = 0x10 + (relTrack * 6);
+        bam[offset] = 40;
+        bam[offset + 1] = 0xFF;
+        bam[offset + 2] = 0xFF;
+        bam[offset + 3] = 0xFF;
+        bam[offset + 4] = 0xFF;
+        bam[offset + 5] = 0xFF;
+    }
+    // Reserve Track 40 system sectors 0 (header), 1 (BAM1), 2 (BAM2), 3 (first dir)
+    setBlockAllocated(40, 0, true);
+    setBlockAllocated(40, 1, true);
+    setBlockAllocated(40, 2, true);
+    setBlockAllocated(40, 3, true);
+    _bam1Dirty = true;
+    _bam2Dirty = true;
+}
+
+bool CbmDos1581::allocateNextFreeSector(uint8_t& outTrack, uint8_t& outSector) {
+    for (int delta = 1; delta <= 40; ++delta) {
+        uint8_t candidates[2] = {
+            (uint8_t)(40 - delta),
+            (uint8_t)(40 + delta)
+        };
+        for (int c = 0; c < 2; ++c) {
+            uint8_t t = candidates[c];
+            if (t < 1 || t > 80 || t == 40) continue;
+            const uint8_t* bam = (t <= 40) ? _secBam1 : _secBam2;
+            uint8_t relTrack = (t <= 40) ? (t - 1) : (t - 41);
+            uint16_t offset = 0x10 + (relTrack * 6);
+            if (bam[offset] > 0) {
+                for (uint8_t s = 0; s < 40; ++s) {
+                    if (isBlockFree(t, s)) {
+                        setBlockAllocated(t, s, true);
+                        outTrack = t;
+                        outSector = s;
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+uint16_t CbmDos1581::countTotalFreeBlocks() const {
+    uint16_t total = 0;
+    for (uint8_t t = 1; t <= 80; ++t) {
+        if (t == 40) continue;
+        const uint8_t* bam = (t <= 40) ? _secBam1 : _secBam2;
+        uint8_t relTrack = (t <= 40) ? (t - 1) : (t - 41);
+        uint16_t offset = 0x10 + (relTrack * 6);
+        total += bam[offset];
+    }
+    return total;
+}
+
+bool CbmDos1581::flushDirtyBamOrIdle() {
+    if (_bam1Dirty) {
+        _state = DosOpState::SAVE_FLUSH_BAM1;
+        return _storage->requestSectorWrite(40, 1, _secBam1);
+    }
+    if (_bam2Dirty) {
+        _state = DosOpState::SAVE_FLUSH_BAM2;
+        return _storage->requestSectorWrite(40, 2, _secBam2);
+    }
+    _state = DosOpState::IDLE;
+    return true;
+}
+
+bool CbmDos1581::executeDosCommand(const char* cmd) {
+    if (!cmd || cmd[0] == '\0') return true;
+    if (!_storage) {
+        setError(74);
+        return false;
+    }
+
+    // Strip trailing CR/LF
+    char clean[64];
+    size_t len = strlen(cmd);
+    if (len >= sizeof(clean)) len = sizeof(clean) - 1;
+    memcpy(clean, cmd, len);
+    clean[len] = '\0';
+    while (len > 0 && (clean[len - 1] == '\r' || clean[len - 1] == '\n')) {
+        clean[--len] = '\0';
+    }
+
+    char op = toupper((unsigned char)clean[0]);
+
+    // 1. INITIALIZE (I or I0)
+    if (op == 'I') {
+        setError(0);
+        return beginMountSystemTrack();
+    }
+
+    // 2. NEW / FORMAT (N0:DISKNAME,ID or N:DISKNAME,ID)
+    if (op == 'N') {
+        const char* p = strchr(clean, ':');
+        if (!p) {
+            setError(34);
+            return false;
+        }
+        p++;
+        const char* comma = strchr(p, ',');
+        memset(_formatDiskName, 0, sizeof(_formatDiskName));
+        if (comma) {
+            size_t nLen = comma - p;
+            if (nLen > 16) nLen = 16;
+            memcpy(_formatDiskName, p, nLen);
+            _formatDiskId[0] = comma[1] ? comma[1] : '0';
+            _formatDiskId[1] = (comma[1] && comma[2]) ? comma[2] : '0';
+            _formatDiskId[2] = '\0';
+        } else {
+            // Short format (re-clear directory & BAM without changing ID)
+            strncpy(_formatDiskName, p, 16);
+            _formatDiskId[0] = _secHeader[0x16] ? (char)_secHeader[0x16] : '0';
+            _formatDiskId[1] = _secHeader[0x17] ? (char)_secHeader[0x17] : '0';
+            _formatDiskId[2] = '\0';
+        }
+
+        // Build fresh Track 40 Sector 0 Header
+        memset(_secHeader, 0, 256);
+        _secHeader[0x00] = 40;
+        _secHeader[0x01] = 3;
+        _secHeader[0x02] = 'D';
+        _secHeader[0x03] = 0x00;
+        writePetsciiName(_formatDiskName, &_secHeader[0x04]);
+        _secHeader[0x14] = 0xA0;
+        _secHeader[0x15] = 0xA0;
+        _secHeader[0x16] = (uint8_t)_formatDiskId[0];
+        _secHeader[0x17] = (uint8_t)_formatDiskId[1];
+        _secHeader[0x18] = 0xA0;
+        _secHeader[0x19] = '3';
+        _secHeader[0x1A] = 'D';
+        _secHeader[0x1B] = 0xA0;
+        _secHeader[0x1C] = 0xA0;
+
+        // Build fresh BAM Sector 1 (Tracks 1-40)
+        memset(_secBam1, 0, 256);
+        _secBam1[0x00] = 40;
+        _secBam1[0x01] = 2;
+        _secBam1[0x02] = 'D';
+        _secBam1[0x03] = 0xBB;
+        _secBam1[0x04] = (uint8_t)_formatDiskId[0];
+        _secBam1[0x05] = (uint8_t)_formatDiskId[1];
+        _secBam1[0x06] = 0xC0;
+
+        // Build fresh BAM Sector 2 (Tracks 41-80)
+        memset(_secBam2, 0, 256);
+        _secBam2[0x00] = 0x00;
+        _secBam2[0x01] = 0xFF;
+        _secBam2[0x02] = 'D';
+        _secBam2[0x03] = 0xBB;
+        _secBam2[0x04] = (uint8_t)_formatDiskId[0];
+        _secBam2[0x05] = (uint8_t)_formatDiskId[1];
+        _secBam2[0x06] = 0xC0;
+
+        resetAllBamFree();
+        _sysMounted = true;
+        _state = DosOpState::NEW_WRITE_HEADER;
+        return _storage->requestSectorWrite(40, 0, _secHeader);
+    }
+
+    if (!_sysMounted) {
+        setError(74);
+        return false;
+    }
+
+    // 3. SCRATCH (S0:PATTERN or S:PATTERN)
+    if (op == 'S') {
+        const char* p = strchr(clean, ':');
+        if (!p || *(p + 1) == '\0') {
+            setError(34);
+            return false;
+        }
+        strncpy(_targetPattern, p + 1, 16);
+        _targetPattern[16] = '\0';
+        _scratchedCount = 0;
+        _dirModified = false;
+        _curTrack = 40;
+        _curSector = 3;
+        _state = DosOpState::SCRATCH_SCAN_DIR;
+        return _storage->requestSectorRead(_curTrack, _curSector);
+    }
+
+    // 4. RENAME (R0:NEWNAME=OLDNAME or R:NEWNAME=OLDNAME)
+    if (op == 'R') {
+        const char* p = strchr(clean, ':');
+        const char* eq = strchr(clean, '=');
+        if (!p || !eq || eq <= p + 1 || *(eq + 1) == '\0') {
+            setError(34);
+            return false;
+        }
+        size_t newLen = eq - (p + 1);
+        if (newLen > 16) newLen = 16;
+        memcpy(_renameNewName, p + 1, newLen);
+        _renameNewName[newLen] = '\0';
+
+        strncpy(_targetPattern, eq + 1, 16);
+        _targetPattern[16] = '\0';
+
+        _curTrack = 40;
+        _curSector = 3;
+        _state = DosOpState::RENAME_SCAN_DIR;
+        return _storage->requestSectorRead(_curTrack, _curSector);
+    }
+
+    // 5. VALIDATE (V or V0)
+    if (op == 'V') {
+        resetAllBamFree();
+        _curTrack = 40;
+        _curSector = 3;
+        _state = DosOpState::VALIDATE_SCAN_DIR;
+        return _storage->requestSectorRead(_curTrack, _curSector);
+    }
+
+    setError(30);
+    return false;
+}
+
+bool CbmDos1581::openChannel(uint8_t channel, const char* rawFilename, bool isWrite) {
+    if (!_sysMounted || !_storage) {
+        setError(74);
+        return false;
+    }
+
+    parseFilename(rawFilename, _parsedName);
+    if (_errCode == 34) return false;
+
+    _eofReached = false;
+    _workIdx = 0;
+    _workLen = 0;
+
+    if (_parsedName.isDirectory && !isWrite) {
+        buildDirectoryHeaderBytes();
+        _curTrack = 40;
+        _curSector = 3;
+        _state = DosOpState::DIR_READ_SECTOR;
+        return _storage->requestSectorRead(_curTrack, _curSector);
+    }
+
+    if (!isWrite) {
+        _curTrack = 40;
+        _curSector = 3;
+        _state = DosOpState::LOAD_FIND_DIR;
+        return _storage->requestSectorRead(_curTrack, _curSector);
+    } else {
+        if (_parsedName.hasWildcard) {
+            setError(33);
+            return false;
+        }
+        _curTrack = 40;
+        _curSector = 3;
+        _blocksWritten = 0;
+        _state = DosOpState::SAVE_CHECK_DIR;
+        return _storage->requestSectorRead(_curTrack, _curSector);
+    }
+}
+
+void CbmDos1581::closeChannel(uint8_t channel) {
+    if (_state == DosOpState::SAVE_WRITE_DATA) {
+        _workBuf[0] = 0x00;
+        _workBuf[1] = (_workIdx > 0) ? (uint8_t)(_workIdx - 1) : 1;
+        while (_workIdx < 256) {
+            _workBuf[_workIdx++] = 0x00;
+        }
+        _blocksWritten++;
+        _state = DosOpState::SAVE_WRITE_DIR;
+        _storage->requestSectorWrite(_curTrack, _curSector, _workBuf);
+        return;
+    }
+    _state = DosOpState::IDLE;
+}
+
+bool CbmDos1581::readNextByte(uint8_t channel, uint8_t& outByte, bool& outEoi) {
+    if (_workIdx >= _workLen) return false;
+
+    outByte = _workBuf[_workIdx++];
+    outEoi = (_eofReached && _workIdx >= _workLen);
+
+    if (_workIdx >= _workLen && !_eofReached) {
+        if (_state == DosOpState::DIR_READ_SECTOR) {
+            if (_nextTrack != 0) {
+                _curTrack = _nextTrack;
+                _curSector = _nextSector;
+                _storage->requestSectorRead(_curTrack, _curSector);
+            } else {
+                buildDirectoryFooterBytes();
+            }
+        } else if (_state == DosOpState::LOAD_READ_DATA) {
+            if (_nextTrack != 0) {
+                _curTrack = _nextTrack;
+                _curSector = _nextSector;
+                _storage->requestSectorRead(_curTrack, _curSector);
+            }
+        }
+    }
+    return true;
+}
+
+bool CbmDos1581::writeNextByte(uint8_t channel, uint8_t inByte) {
+    if (_state != DosOpState::SAVE_WRITE_DATA) return false;
+
+    if (_workIdx == 0) {
+        uint8_t nextT = 0, nextS = 0;
+        if (!allocateNextFreeSector(nextT, nextS)) {
+            setError(72);
+            return false;
+        }
+        if (_blocksWritten == 0) {
+            _activeEntry.startTrack = nextT;
+            _activeEntry.startSector = nextS;
+        }
+        _curTrack = nextT;
+        _curSector = nextS;
+        _workIdx = 2;
+    }
+
+    _workBuf[_workIdx++] = inByte;
+
+    if (_workIdx == 256) {
+        uint8_t nextT = 0, nextS = 0;
+        if (!allocateNextFreeSector(nextT, nextS)) {
+            setError(72);
+            return false;
+        }
+        _workBuf[0] = nextT;
+        _workBuf[1] = nextS;
+        _blocksWritten++;
+        _storage->requestSectorWrite(_curTrack, _curSector, _workBuf);
+
+        _curTrack = nextT;
+        _curSector = nextS;
+        _workIdx = 2;
+    }
+    return true;
+}
+
+void CbmDos1581::onSectorReadComplete(uint8_t track, uint8_t sector, const uint8_t* data) {
+    switch (_state) {
+        case DosOpState::MOUNT_READ_HEADER:
+            memcpy(_secHeader, data, 256);
+            _state = DosOpState::MOUNT_READ_BAM1;
+            _storage->requestSectorRead(40, 1);
+            break;
+
+        case DosOpState::MOUNT_READ_BAM1:
+            memcpy(_secBam1, data, 256);
+            _state = DosOpState::MOUNT_READ_BAM2;
+            _storage->requestSectorRead(40, 2);
+            break;
+
+        case DosOpState::MOUNT_READ_BAM2:
+            memcpy(_secBam2, data, 256);
+            _sysMounted = true;
+            _state = DosOpState::IDLE;
+            break;
+
+        case DosOpState::DIR_READ_SECTOR: {
+            _nextTrack = data[0];
+            _nextSector = data[1];
+            _workIdx = 0;
+            _workLen = 0;
+            for (uint8_t slot = 0; slot < 8; ++slot) {
+                const uint8_t* entry = &data[slot * 32];
+                if ((entry[2] & 0x07) != 0) {
+                    char candidate[17];
+                    extractPetsciiName(&entry[5], candidate);
+                    if (matchWildcard(_parsedName.name, candidate)) {
+                        buildDirectoryEntryLine(entry);
+                    }
+                }
+            }
+            if (_workLen == 0) {
+                if (_nextTrack != 0) {
+                    _curTrack = _nextTrack;
+                    _curSector = _nextSector;
+                    _storage->requestSectorRead(_curTrack, _curSector);
+                } else {
+                    buildDirectoryFooterBytes();
+                }
+            }
+            break;
+        }
+
+        case DosOpState::LOAD_FIND_DIR: {
+            uint8_t nextT = data[0];
+            uint8_t nextS = data[1];
+            for (uint8_t slot = 0; slot < 8; ++slot) {
+                const uint8_t* entry = &data[slot * 32];
+                if ((entry[2] & 0x07) != 0) {
+                    char candidate[17];
+                    extractPetsciiName(&entry[5], candidate);
+                    if (matchWildcard(_parsedName.name, candidate)) {
+                        _curTrack = entry[3];
+                        _curSector = entry[4];
+                        _state = DosOpState::LOAD_READ_DATA;
+                        _storage->requestSectorRead(_curTrack, _curSector);
+                        return;
+                    }
+                }
+            }
+            if (nextT != 0) {
+                _curTrack = nextT;
+                _curSector = nextS;
+                _storage->requestSectorRead(_curTrack, _curSector);
+            } else {
+                setError(62);
+            }
+            break;
+        }
+
+        case DosOpState::LOAD_READ_DATA: {
+            _nextTrack = data[0];
+            _nextSector = data[1];
+            if (_nextTrack == 0) {
+                uint8_t validBytes = (_nextSector >= 1) ? (_nextSector - 1) : 0;
+                memcpy(_workBuf, &data[2], validBytes);
+                _workIdx = 0;
+                _workLen = validBytes;
+                _eofReached = true;
+            } else {
+                memcpy(_workBuf, &data[2], 254);
+                _workIdx = 0;
+                _workLen = 254;
+                _eofReached = false;
+            }
+            break;
+        }
+
+        case DosOpState::SAVE_CHECK_DIR: {
+            uint8_t nextT = data[0];
+            uint8_t nextS = data[1];
+            for (uint8_t slot = 0; slot < 8; ++slot) {
+                const uint8_t* entry = &data[slot * 32];
+                if ((entry[2] & 0x07) != 0) {
+                    char candidate[17];
+                    extractPetsciiName(&entry[5], candidate);
+                    if (strcmp(_parsedName.name, candidate) == 0) {
+                        if (!_parsedName.replace) {
+                            setError(63);
+                            return;
+                        }
+                        // Reuse existing slot for @: overwrite
+                        _activeEntry.dirTrack = _curTrack;
+                        _activeEntry.dirSector = _curSector;
+                        _activeEntry.slotOffset = slot * 32;
+                        _workIdx = 0;
+                        _state = DosOpState::SAVE_WRITE_DATA;
+                        return;
+                    }
+                }
+            }
+            if (nextT != 0) {
+                _curTrack = nextT;
+                _curSector = nextS;
+                _storage->requestSectorRead(_curTrack, _curSector);
+            } else {
+                _curTrack = 40;
+                _curSector = 3;
+                _state = DosOpState::SAVE_FIND_FREE_SLOT;
+                _storage->requestSectorRead(_curTrack, _curSector);
+            }
+            break;
+        }
+
+        case DosOpState::SAVE_FIND_FREE_SLOT: {
+            uint8_t nextT = data[0];
+            uint8_t nextS = data[1];
+            for (uint8_t slot = 0; slot < 8; ++slot) {
+                const uint8_t* entry = &data[slot * 32];
+                if ((entry[2] & 0x07) == 0) {
+                    _activeEntry.dirTrack = _curTrack;
+                    _activeEntry.dirSector = _curSector;
+                    _activeEntry.slotOffset = slot * 32;
+                    _workIdx = 0;
+                    _state = DosOpState::SAVE_WRITE_DATA;
+                    return;
+                }
+            }
+            if (nextT != 0) {
+                _curTrack = nextT;
+                _curSector = nextS;
+                _storage->requestSectorRead(_curTrack, _curSector);
+            } else {
+                setError(72);
+            }
+            break;
+        }
+
+        // --- SCRATCH (S0:) ---
+        case DosOpState::SCRATCH_SCAN_DIR: {
+            memcpy(_workBuf, data, 256);
+            _nextTrack = _workBuf[0];
+            _nextSector = _workBuf[1];
+
+            for (uint8_t slot = 0; slot < 8; ++slot) {
+                uint8_t* entry = &_workBuf[slot * 32];
+                if ((entry[2] & 0x07) != 0) {
+                    char candidate[17];
+                    extractPetsciiName(&entry[5], candidate);
+                    if (matchWildcard(_targetPattern, candidate)) {
+                        uint8_t chainT = entry[3];
+                        uint8_t chainS = entry[4];
+                        entry[2] = 0x00; // Mark slot scratched/deleted
+                        _scratchedCount++;
+                        _dirModified = true;
+                        if (chainT >= 1 && chainT <= 80 && chainS < 40) {
+                            _state = DosOpState::SCRATCH_FREE_CHAIN;
+                            _storage->requestSectorRead(chainT, chainS);
+                            return;
+                        }
+                    }
+                }
+            }
+
+            if (_dirModified) {
+                _dirModified = false;
+                _state = DosOpState::SCRATCH_WRITE_DIR;
+                _storage->requestSectorWrite(_curTrack, _curSector, _workBuf);
+            } else if (_nextTrack != 0) {
+                _curTrack = _nextTrack;
+                _curSector = _nextSector;
+                _storage->requestSectorRead(_curTrack, _curSector);
+            } else {
+                setError(1, _scratchedCount, 0);
+                flushDirtyBamOrIdle();
+            }
+            break;
+        }
+
+        case DosOpState::SCRATCH_FREE_CHAIN: {
+            setBlockAllocated(track, sector, false);
+            uint8_t chainNextT = data[0];
+            uint8_t chainNextS = data[1];
+            if (chainNextT >= 1 && chainNextT <= 80 && chainNextS < 40) {
+                _storage->requestSectorRead(chainNextT, chainNextS);
+            } else {
+                // Re-read current directory sector to continue scanning remaining slots
+                _state = DosOpState::SCRATCH_SCAN_DIR;
+                _storage->requestSectorRead(_curTrack, _curSector);
+            }
+            break;
+        }
+
+        // --- RENAME (R0:NEW=OLD) ---
+        case DosOpState::RENAME_SCAN_DIR: {
+            memcpy(_workBuf, data, 256);
+            uint8_t nextT = _workBuf[0];
+            uint8_t nextS = _workBuf[1];
+
+            for (uint8_t slot = 0; slot < 8; ++slot) {
+                uint8_t* entry = &_workBuf[slot * 32];
+                if ((entry[2] & 0x07) != 0) {
+                    char candidate[17];
+                    extractPetsciiName(&entry[5], candidate);
+                    if (strcmp(_targetPattern, candidate) == 0) {
+                        writePetsciiName(_renameNewName, &entry[5]);
+                        _state = DosOpState::RENAME_WRITE_DIR;
+                        _storage->requestSectorWrite(_curTrack, _curSector, _workBuf);
+                        return;
+                    }
+                }
+            }
+
+            if (nextT != 0) {
+                _curTrack = nextT;
+                _curSector = nextS;
+                _storage->requestSectorRead(_curTrack, _curSector);
+            } else {
+                setError(62);
+            }
+            break;
+        }
+
+        // --- VALIDATE (V0) ---
+        case DosOpState::VALIDATE_SCAN_DIR: {
+            memcpy(_workBuf, data, 256);
+            setBlockAllocated(_curTrack, _curSector, true);
+            _nextTrack = _workBuf[0];
+            _nextSector = _workBuf[1];
+
+            for (uint8_t slot = 0; slot < 8; ++slot) {
+                uint8_t* entry = &_workBuf[slot * 32];
+                uint8_t typeByte = entry[2];
+                if ((typeByte & 0x07) != 0) {
+                    // Remove unclosed ("splat") files
+                    if ((typeByte & 0x80) == 0) {
+                        entry[2] = 0x00;
+                        _dirModified = true;
+                    } else if (!_dirModified) {
+                        uint8_t chainT = entry[3];
+                        uint8_t chainS = entry[4];
+                        if (chainT >= 1 && chainT <= 80 && chainS < 40 && isBlockFree(chainT, chainS)) {
+                            _state = DosOpState::VALIDATE_WALK_CHAIN;
+                            _storage->requestSectorRead(chainT, chainS);
+                            return;
+                        }
+                    }
+                }
+            }
+
+            if (_dirModified) {
+                _dirModified = false;
+                _storage->requestSectorWrite(_curTrack, _curSector, _workBuf);
+            } else if (_nextTrack != 0) {
+                _curTrack = _nextTrack;
+                _curSector = _nextSector;
+                _storage->requestSectorRead(_curTrack, _curSector);
+            } else {
+                setError(0);
+                flushDirtyBamOrIdle();
+            }
+            break;
+        }
+
+        case DosOpState::VALIDATE_WALK_CHAIN: {
+            setBlockAllocated(track, sector, true);
+            uint8_t chainNextT = data[0];
+            uint8_t chainNextS = data[1];
+            if (chainNextT >= 1 && chainNextT <= 80 && chainNextS < 40 && isBlockFree(chainNextT, chainNextS)) {
+                _storage->requestSectorRead(chainNextT, chainNextS);
+            } else {
+                _state = DosOpState::VALIDATE_SCAN_DIR;
+                _storage->requestSectorRead(_curTrack, _curSector);
+            }
+            break;
+        }
+
+        default:
+            break;
+    }
+}
+
+void CbmDos1581::onSectorWriteComplete(uint8_t track, uint8_t sector) {
+    switch (_state) {
+        case DosOpState::SAVE_WRITE_DIR: {
+            memset(_workBuf, 0, 256);
+            if (_activeEntry.dirTrack == 40 && _activeEntry.dirSector == 3) {
+                _workBuf[0] = 0x00;
+                _workBuf[1] = 0xFF;
+            }
+            uint8_t* slot = &_workBuf[_activeEntry.slotOffset];
+            slot[2] = (uint8_t)_parsedName.type;
+            slot[3] = _activeEntry.startTrack;
+            slot[4] = _activeEntry.startSector;
+            writePetsciiName(_parsedName.name, &slot[5]);
+            slot[30] = (uint8_t)(_blocksWritten & 0xFF);
+            slot[31] = (uint8_t)((_blocksWritten >> 8) & 0xFF);
+
+            _state = DosOpState::SAVE_FLUSH_BAM1;
+            _storage->requestSectorWrite(_activeEntry.dirTrack, _activeEntry.dirSector, _workBuf);
+            break;
+        }
+
+        case DosOpState::SAVE_FLUSH_BAM1:
+            _bam1Dirty = false;
+            if (_bam2Dirty) {
+                _state = DosOpState::SAVE_FLUSH_BAM2;
+                _storage->requestSectorWrite(40, 2, _secBam2);
+            } else {
+                _state = DosOpState::IDLE;
+            }
+            break;
+
+        case DosOpState::SAVE_FLUSH_BAM2:
+            _bam2Dirty = false;
+            _state = DosOpState::IDLE;
+            break;
+
+        case DosOpState::SCRATCH_WRITE_DIR:
+            if (_nextTrack != 0) {
+                _curTrack = _nextTrack;
+                _curSector = _nextSector;
+                _state = DosOpState::SCRATCH_SCAN_DIR;
+                _storage->requestSectorRead(_curTrack, _curSector);
+            } else {
+                setError(1, _scratchedCount, 0);
+                flushDirtyBamOrIdle();
+            }
+            break;
+
+        case DosOpState::RENAME_WRITE_DIR:
+            setError(0);
+            _state = DosOpState::IDLE;
+            break;
+
+        case DosOpState::NEW_WRITE_HEADER:
+            _state = DosOpState::NEW_WRITE_BAM1;
+            _storage->requestSectorWrite(40, 1, _secBam1);
+            break;
+
+        case DosOpState::NEW_WRITE_BAM1:
+            _bam1Dirty = false;
+            _state = DosOpState::NEW_WRITE_BAM2;
+            _storage->requestSectorWrite(40, 2, _secBam2);
+            break;
+
+        case DosOpState::NEW_WRITE_BAM2:
+            _bam2Dirty = false;
+            memset(_workBuf, 0, 256);
+            _workBuf[0] = 0x00;
+            _workBuf[1] = 0xFF;
+            _state = DosOpState::NEW_WRITE_DIR;
+            _storage->requestSectorWrite(40, 3, _workBuf);
+            break;
+
+        case DosOpState::NEW_WRITE_DIR:
+            setError(0);
+            _state = DosOpState::IDLE;
+            break;
+
+        case DosOpState::VALIDATE_SCAN_DIR:
+            if (_nextTrack != 0) {
+                _curTrack = _nextTrack;
+                _curSector = _nextSector;
+                _storage->requestSectorRead(_curTrack, _curSector);
+            } else {
+                setError(0);
+                flushDirtyBamOrIdle();
+            }
+            break;
+
+        default:
+            break;
+    }
+}
+
+void CbmDos1581::buildDirectoryHeaderBytes() {
+    uint16_t idx = 0;
+    _workBuf[idx++] = 0x01;
+    _workBuf[idx++] = 0x04;
+    _workBuf[idx++] = 0x01;
+    _workBuf[idx++] = 0x01;
+    _workBuf[idx++] = 0x00;
+    _workBuf[idx++] = 0x00;
+    _workBuf[idx++] = 0x12;
+    _workBuf[idx++] = '"';
+
+    for (uint8_t i = 0; i < 16; ++i) {
+        uint8_t c = _secHeader[0x04 + i];
+        _workBuf[idx++] = (c == 0xA0) ? ' ' : c;
+    }
+
+    _workBuf[idx++] = '"';
+    _workBuf[idx++] = ' ';
+    _workBuf[idx++] = _secHeader[0x16] ? _secHeader[0x16] : '0';
+    _workBuf[idx++] = _secHeader[0x17] ? _secHeader[0x17] : '0';
+    _workBuf[idx++] = ' ';
+    _workBuf[idx++] = _secHeader[0x19] ? _secHeader[0x19] : '3';
+    _workBuf[idx++] = _secHeader[0x1A] ? _secHeader[0x1A] : 'D';
+    _workBuf[idx++] = 0x00;
+
+    _workIdx = 0;
+    _workLen = idx;
+}
+
+void CbmDos1581::buildDirectoryEntryLine(const uint8_t* slot32) {
+    if (static_cast<size_t>(_workLen) + 32U > sizeof(_workBuf)) return;
+    uint16_t idx = _workLen;
+
+    uint16_t blocks = slot32[30] | ((uint16_t)slot32[31] << 8);
+    _workBuf[idx++] = 0x01;
+    _workBuf[idx++] = 0x01;
+    _workBuf[idx++] = (uint8_t)(blocks & 0xFF);
+    _workBuf[idx++] = (uint8_t)((blocks >> 8) & 0xFF);
+
+    if (blocks < 10) _workBuf[idx++] = ' ';
+    if (blocks < 100) _workBuf[idx++] = ' ';
+    if (blocks < 1000) _workBuf[idx++] = ' ';
+
+    _workBuf[idx++] = '"';
+    bool closedQuote = false;
+    for (uint8_t i = 0; i < 16; ++i) {
+        uint8_t c = slot32[5 + i];
+        if (c == 0xA0 && !closedQuote) {
+            _workBuf[idx++] = '"';
+            closedQuote = true;
+        }
+        _workBuf[idx++] = (c == 0xA0) ? ' ' : c;
+    }
+    if (!closedQuote) _workBuf[idx++] = '"';
+    else _workBuf[idx++] = ' ';
+
+    uint8_t rawType = slot32[2];
+    _workBuf[idx++] = (rawType & 0x80) ? ' ' : '*';
+
+    const char* typeStr = "DEL";
+    switch (rawType & 0x07) {
+        case 1: typeStr = "SEQ"; break;
+        case 2: typeStr = "PRG"; break;
+        case 3: typeStr = "USR"; break;
+        case 4: typeStr = "REL"; break;
+    }
+    _workBuf[idx++] = typeStr[0];
+    _workBuf[idx++] = typeStr[1];
+    _workBuf[idx++] = typeStr[2];
+    _workBuf[idx++] = (rawType & 0x40) ? '<' : ' ';
+    _workBuf[idx++] = 0x00;
+
+    _workLen = idx;
+}
+
+void CbmDos1581::buildDirectoryFooterBytes() {
+    uint16_t idx = 0;
+    uint16_t freeBlocks = countTotalFreeBlocks();
+
+    _workBuf[idx++] = 0x01;
+    _workBuf[idx++] = 0x01;
+    _workBuf[idx++] = (uint8_t)(freeBlocks & 0xFF);
+    _workBuf[idx++] = (uint8_t)((freeBlocks >> 8) & 0xFF);
+
+    const char* footer = "BLOCKS FREE.             ";
+    memcpy(&_workBuf[idx], footer, 25);
+    idx += 25;
+
+    _workBuf[idx++] = 0x00;
+    _workBuf[idx++] = 0x00;
+    _workBuf[idx++] = 0x00;
+
+    _workIdx = 0;
+    _workLen = idx;
+    _eofReached = true;
+}
