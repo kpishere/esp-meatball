@@ -474,8 +474,16 @@ void CbmDos1581::closeChannel(uint8_t channel) {
     _state = DosOpState::IDLE;
 }
 
-bool CbmDos1581::readNextByte(uint8_t channel, uint8_t& outByte, bool& outEoi) {
-    if (_workIdx >= _workLen) return false;
+IecReadResult CbmDos1581::readNextByte(uint8_t channel, uint8_t& outByte, bool& outEoi) {
+    (void)channel;
+
+    if (_workIdx >= _workLen) {
+        if (_eofReached || _state == DosOpState::IDLE || _state == DosOpState::ERROR_STATE) {
+            return IecReadResult::END_OR_ERROR;
+        }
+        // Still waiting on async NFS sector read (DIR_READ_SECTOR, LOAD_FIND_DIR, LOAD_READ_DATA)
+        return IecReadResult::WAIT_ASYNC;
+    }
 
     outByte = _workBuf[_workIdx++];
     outEoi = (_eofReached && _workIdx >= _workLen);
@@ -497,7 +505,7 @@ bool CbmDos1581::readNextByte(uint8_t channel, uint8_t& outByte, bool& outEoi) {
             }
         }
     }
-    return true;
+    return IecReadResult::BYTE_READY;
 }
 
 bool CbmDos1581::writeNextByte(uint8_t channel, uint8_t inByte) {

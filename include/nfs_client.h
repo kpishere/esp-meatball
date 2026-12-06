@@ -2,7 +2,7 @@
 
 #include <Arduino.h>
 #include <IPAddress.h>
-#include <ESPAsyncUDP.h>
+#include <WiFiUdp.h>
 #include "reactor.h"
 
 // RFC 1813 NFSv3 Maximum File Handle Size
@@ -83,7 +83,8 @@ public:
 
 private:
     KernelReactor& reactor_;
-    AsyncUDP udp_;
+    //AsyncUDP udp_;
+    WiFiUDP udp_;
 
     IPAddress serverIp_;
     char serverHost_[64] = {0};
@@ -129,7 +130,7 @@ private:
     void sendWriteRequest();
     void transmitPacket(uint16_t port, const uint8_t* data, size_t len);
 
-    void onPacketReceived(AsyncUDPPacket& packet);
+    void processIncomingPacket(const uint8_t* data, size_t len);
     void handlePortmapReply(const uint8_t* payload, size_t len);
     void handleMountReply(const uint8_t* payload, size_t len);
     void handleLookupReply(const uint8_t* payload, size_t len);

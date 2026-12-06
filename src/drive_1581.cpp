@@ -14,6 +14,33 @@ void appendU16LE(uint8_t* buf, size_t& pos, uint16_t val) {
 }
 } // namespace
 
+char petsciiToAsciiChar(uint8_t c) {
+    if (c >= 0x41 && c <= 0x5A) {
+        // Unshifted C64 keys ('a'..'z' in SHIFT+C= mode) -> lowercase ASCII
+        return static_cast<char>(c + 0x20);
+    }
+    if (c >= 0xC1 && c <= 0xDA) {
+        // Shifted C64 keys ('A'..'Z' in SHIFT+C= mode) -> uppercase ASCII
+        return static_cast<char>(c - 0x80);
+    }
+    if (c >= 0x61 && c <= 0x7A) {
+        // Alternate lowercase range -> uppercase ASCII
+        return static_cast<char>(c - 0x20);
+    }
+    if (c == 0xA4) {
+        // PETSCII underscore graphic -> ASCII '_'
+        return '_';
+    }
+    return static_cast<char>(c);
+} // namespace
+
+void convertPetsciiPayloadToAscii(char* str) {
+    for (size_t i = 0; str[i] != '\0'; ++i) {
+        str[i] = petsciiToAsciiChar(static_cast<uint8_t>(str[i]));
+    }
+} // namespace
+
+
 Drive1581::Drive1581(KernelReactor& reactor, IecBus& iecBus, NfsClient& nfsClient)
     : reactor_(reactor), iecBus_(iecBus), nfsClient_(nfsClient), dos_() {
     memset(openNameBuf_, 0, sizeof(openNameBuf_));
@@ -21,14 +48,26 @@ Drive1581::Drive1581(KernelReactor& reactor, IecBus& iecBus, NfsClient& nfsClien
 
 void Drive1581::begin() {
     if (!LittleFS.begin()) {
-        Serial.println(F("[FS] LittleFS mount failed, formatting..."));
+        //Serial.println(F("[FS] LittleFS mount failed, formatting..."));
         LittleFS.format();
         if (!LittleFS.begin()) {
-            Serial.println(F("[FS] LittleFS mount failed after format!"));
+            //Serial.println(F("[FS] LittleFS mount failed after format!"));
         }
     }
     loadConfig();
     dos_.attachStorage(this);
+}
+
+void Drive1581::poll() {
+    if (deferredSectorRead_ && (iecBus_.isIdle() || iecBus_.isWaitingTalk())) {
+        deferredSectorRead_ = false;
+        uint32_t offset = (static_cast<uint32_t>(activeTrack_ - 1) * 40U + activeSector_) * 256U;
+        nfsClient_.readAsync(offset, 256, sectorBuf_);
+    }
+    if (deferredDirRead_ && (iecBus_.isIdle() || iecBus_.isWaitingTalk())) {
+        deferredDirRead_ = false;
+        nfsClient_.readDirAsync(0);
+    }
 }
 
 bool Drive1581::requestSectorRead(uint8_t track, uint8_t sector) {
@@ -37,6 +76,13 @@ bool Drive1581::requestSectorRead(uint8_t track, uint8_t sector) {
     }
     activeTrack_ = track;
     activeSector_ = sector;
+
+    // Defer UDP packet transmission until the active IEC ATN/LISTEN frame completes
+    if (!iecBus_.isIdle()) {
+        deferredSectorRead_ = true;
+        return true;
+    }
+
     uint32_t offset = (static_cast<uint32_t>(track - 1) * 40U + sector) * 256U;
     return nfsClient_.readAsync(offset, 256, sectorBuf_);
 }
@@ -83,6 +129,7 @@ void Drive1581::handleReactorEvent(const ReactorEvent& ev) {
             break;
 
         case EventType::NFS_MOUNTED:
+            //Serial.printf("[NFS] Mounted! arg1=%u\n", ev.arg1);
             if (ev.arg1 == 1) {
                 // Image handle resolved -> mount Track 40 header & BAM
                 dos_.beginMountSystemTrack();
@@ -106,7 +153,7 @@ void Drive1581::handleReactorEvent(const ReactorEvent& ev) {
             break;
 
         case EventType::NFS_SECTOR_READY:
-            dos_.onSectorReadComplete((ev.arg1 >> 8) & 0xFF, ev.arg1 & 0xFF, 0);
+            dos_.onSectorReadComplete(activeTrack_, activeSector_, sectorBuf_);
             break;
 
         case EventType::NFS_SECTOR_WRITTEN:
@@ -114,7 +161,7 @@ void Drive1581::handleReactorEvent(const ReactorEvent& ev) {
                 provOffset_ += sizeof(zeroChunk_);
                 advanceNewD81Provisioning();
             } else {
-                dos_.onSectorWriteComplete((ev.arg1 >> 8) & 0xFF, ev.arg1 & 0xFF);
+                dos_.onSectorWriteComplete(activeTrack_, activeSector_);
                 if (provState_ == ImageProvisionState::FORMATTING_1581 && dos_.isSystemMounted()) {
                     provState_ = ImageProvisionState::IDLE;
                     saveConfig();
@@ -124,6 +171,7 @@ void Drive1581::handleReactorEvent(const ReactorEvent& ev) {
             break;
 
         case EventType::NFS_ERROR:
+            //Serial.printf("[NFS] Error code=%u\n", ev.arg1);
             provState_ = ImageProvisionState::IDLE;
             setStatus(74, "DRIVE NOT READY", 0, static_cast<uint8_t>(ev.arg1));
             break;
@@ -183,6 +231,8 @@ bool Drive1581::onIecWriteByte(uint8_t channel, uint8_t byte, bool eoi) {
     }
 
     if (eoi) {
+        //Serial.printf("[DOS OPEN] ch=%u name='%s'\n", channel, openNameBuf_[channel]);
+
         // Special prefix "$:*.D81" or "$@" lists .D81 images in the NFS export
         if (channel == 0 &&
             (strncmp(openNameBuf_[0], "$:*.D81", 7) == 0 || strncmp(openNameBuf_[0], "$@", 2) == 0)) {
@@ -204,34 +254,42 @@ bool Drive1581::onIecWriteByte(uint8_t channel, uint8_t byte, bool eoi) {
     return true;
 }
 
-
-bool Drive1581::onIecReadByte(uint8_t channel, uint8_t& outByte, bool& outEoi) {
+IecReadResult Drive1581::onIecReadByte(uint8_t channel, uint8_t& outByte, bool& outEoi) {
     // 1. Channel 15: Stream CBM DOS ASCII error/status message
     if (channel == 15) {
-        size_t len = strlen(statusStr_);
-        if (len == 0) {
+        if (statusPos_ == 0) {
+            if (statusStr_[0] == '\0') {
+                setStatus(0, "OK", 0, 0);
+            }
+            strncpy(statusTxBuf_, statusStr_, sizeof(statusTxBuf_) - 1);
+            statusTxBuf_[sizeof(statusTxBuf_) - 1] = '\0';
+            statusTxLen_ = strlen(statusTxBuf_);
             setStatus(0, "OK", 0, 0);
-            len = strlen(statusStr_);
         }
-        if (statusPos_ >= len) {
+
+        if (statusPos_ >= statusTxLen_) {
             statusPos_ = 0;
-            return false;
+            return IecReadResult::END_OR_ERROR;
         }
-        outByte = static_cast<uint8_t>(statusStr_[statusPos_++]);
-        outEoi = (statusPos_ >= len);
+
+        outByte = static_cast<uint8_t>(statusTxBuf_[statusPos_++]);
+        outEoi = (statusPos_ >= statusTxLen_);
         if (outEoi) {
             statusPos_ = 0;
-            setStatus(0, "OK", 0, 0); // Reset to 00,OK after host reads error
         }
-        return true;
+        return IecReadResult::BYTE_READY;
     }
 
-    // 2. NFS Export Directory Browser Mode (LOAD "$:*.D81",8 or LIST:)
+    // 2. NFS Export Directory Browser Mode (LOAD "$:*.D81",8)
     if (browseExportMode_ && channel == 0) {
+        if (browseBasicLen_ == 0) {
+            // Still waiting on async NFSPROC3_READDIR reply
+            return IecReadResult::WAIT_ASYNC;
+        }
         if (browseBasicPos_ >= browseBasicLen_) {
             browseBasicPos_ = 0;
             browseExportMode_ = false;
-            return false;
+            return IecReadResult::END_OR_ERROR;
         }
         outByte = browseBasicBuf_[browseBasicPos_++];
         outEoi = (browseBasicPos_ >= browseBasicLen_);
@@ -239,13 +297,12 @@ bool Drive1581::onIecReadByte(uint8_t channel, uint8_t& outByte, bool& outEoi) {
             browseBasicPos_ = 0;
             browseExportMode_ = false;
         }
-        return true;
+        return IecReadResult::BYTE_READY;
     }
 
     // 3. Channels 0-14: Stream active .D81 file or directory bytes from CbmDos1581
     return dos_.readNextByte(channel, outByte, outEoi);
 }
-
 
 void Drive1581::parseChannel15Command(const uint8_t* rawCmd, size_t len) {
     char cmd[128];
@@ -254,6 +311,13 @@ void Drive1581::parseChannel15Command(const uint8_t* rawCmd, size_t len) {
     cmd[copyLen] = '\0';
     while (copyLen > 0 && (cmd[copyLen - 1] == '\r' || cmd[copyLen - 1] == '\n' || cmd[copyLen - 1] == ' ')) {
         cmd[--copyLen] = '\0';
+    }
+    
+    // Convert arguments after ':' from PETSCII to mixed-case ASCII
+    // (Use SHIFT + C= on the C64 so unshifted = lowercase, SHIFT = uppercase)
+    char* colon = strchr(cmd, ':');
+    if (colon != nullptr) {
+        convertPetsciiPayloadToAscii(colon + 1);
     }
 
     // 1. WIFI:SSID,PASSWORD

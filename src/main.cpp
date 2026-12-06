@@ -82,6 +82,11 @@ void loop() {
     // (Automatically enters Tier 2 IRAM critical section during 1581 Burst transfers)
     iecBus.poll();
 
+    drive1581.poll();
+
+    // Tier 1: Periodic NFSv3 RPC timeout & retry tick
+    nfsClient.tick();
+    
     // Tier 1: Drain lock-free Reactor event queue into Drive1581
     reactor.poll(dispatchReactorEvent, &drive1581);
 

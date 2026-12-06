@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include <stdint.h>
+#include "iec_bus.h"
 
 enum class CbmFileType : uint8_t {
     DEL = 0x80,
@@ -78,7 +79,7 @@ public:
     bool openChannel(uint8_t channel, const char* rawFilename, bool isWrite);
     void closeChannel(uint8_t channel);
 
-    bool readNextByte(uint8_t channel, uint8_t& outByte, bool& outEoi);
+    IecReadResult readNextByte(uint8_t channel, uint8_t& outByte, bool& outEoi);
     bool writeNextByte(uint8_t channel, uint8_t inByte);
 
     bool executeDosCommand(const char* cmd);

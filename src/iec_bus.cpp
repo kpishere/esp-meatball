@@ -3,6 +3,11 @@
 volatile bool IecBus::_atnPending = false;
 volatile bool IecBus::_resetPending = false;
 
+struct IrqLock {
+    IrqLock()  { noInterrupts(); }
+    ~IrqLock() { interrupts(); }
+};
+
 IecBus::IecBus(KernelReactor& reactor, uint8_t deviceId)
     : _reactor(reactor),
       _delegate(nullptr),
@@ -108,8 +113,8 @@ void IecBus::poll() {
             bool eoi = false;
             if (receiveByte(cmdByte, eoi, true)) {
                 handleAtnCommandByte(cmdByte);
-                if (cmdByte >= 0x60) {
-                    waitForLineState(PIN_IEC_ATN, true, 500);
+                if (cmdByte == 0x3F || cmdByte == 0x5F || cmdByte >= 0x60) {
+                    waitForLineState(PIN_IEC_ATN, true, 1000);
                 }
             } else if (readAtn()) {
                 if (_isListener) {
@@ -150,41 +155,54 @@ void IecBus::poll() {
         }
 
         case IecProtocolState::TURNAROUND_TO_TALK: {
-            if (!waitForLineState(PIN_IEC_CLK, true, 2000)) {
+            if (!waitForLineState(PIN_IEC_CLK, true, 5000)) {
+                //Serial.println(F("[IEC] TURNAROUND TIMEOUT waiting for CLK HIGH"));
                 _state = IecProtocolState::BUS_ERROR_TIMEOUT;
                 break;
             }
-            releaseData();
-            pullClkLow();
-            delayMicroseconds(80);
+            releaseData();          // 1. Hand DATA ownership back to C64 first
+            delayMicroseconds(20);  // 2. Let C64 pull DATA low
+            pullClkLow();           // 3. Assert Talker CLK low
+            delayMicroseconds(100); // 4. Standard T_DA turnaround hold (>= 80us)
+            //Serial.printf("[IEC] TALK START ch=%u\n", _currentChannel);
             _state = IecProtocolState::TALK_DATA_LOOP;
             break;
-        }
+        }        
 
         case IecProtocolState::TALK_DATA_LOOP: {
-            if (!readAtn()) {
-                releaseClk();
-                _isTalker = false;
-                _state = IecProtocolState::ATN_ACTIVE_RECV;
-                break;
-            }
-
-            uint8_t outByte = 0;
-            bool isEoi = false;
-            if (_delegate && _delegate->onIecReadByte(_currentChannel, outByte, isEoi)) {
-                if (!sendByte(outByte, isEoi)) {
+            while (true) {
+                if (!readAtn()) {
                     releaseClk();
                     _isTalker = false;
-                    _state = IecProtocolState::BUS_IDLE;
-                } else if (isEoi) {
-                    releaseClk();
-                    _isTalker = false;
-                    _state = IecProtocolState::BUS_IDLE;
+                    _state = IecProtocolState::ATN_ACTIVE_RECV;
+                    break;
                 }
-            } else {
-                releaseClk();
-                _isTalker = false;
-                _state = IecProtocolState::BUS_IDLE;
+
+                uint8_t outByte = 0;
+                bool isEoi = false;
+                IecReadResult res = _delegate
+                                        ? _delegate->onIecReadByte(_currentChannel, outByte, isEoi)
+                                        : IecReadResult::END_OR_ERROR;
+
+                if (res == IecReadResult::WAIT_ASYNC) {
+                    // Hold CLK LOW and return to loop() so Drive1581/NfsClient can fetch the sector
+                    break;
+                }
+
+                if (res == IecReadResult::BYTE_READY) {
+                    if (!sendByte(outByte, isEoi) || isEoi) {
+                        releaseClk();
+                        _isTalker = false;
+                        _state = IecProtocolState::BUS_IDLE;
+                        break;
+                    }
+                    // Continue immediately to the next buffered byte without Wi-Fi/yield jitter!
+                } else {
+                    releaseClk();
+                    _isTalker = false;
+                    _state = IecProtocolState::BUS_IDLE;
+                    break;
+                }
             }
             break;
         }
@@ -273,7 +291,6 @@ void IecBus::handleAtnCommandByte(uint8_t cmd) {
 
     if (cmd == static_cast<uint8_t>(IecAtnCommand::UNLISTEN)) {
         _isListener = false;
-        releaseData();
         return;
     }
     if (cmd == static_cast<uint8_t>(IecAtnCommand::UNTALK)) {
@@ -382,22 +399,27 @@ bool IecBus::sendByte(uint8_t byte, bool isEoi) {
     pullClkLow();
     delayMicroseconds(40);
 
-    for (uint8_t bit = 0; bit < 8; bit++) {
-        if ((byte >> bit) & 0x01) {
+    { 
+        IrqLock lck;
+        for (uint8_t bit = 0; bit < 8; bit++) {
+            if ((byte >> bit) & 0x01) {
+                releaseData();
+            } else {
+                pullDataLow();
+            }
+            delayMicroseconds(60);
+            releaseClk();
+            delayMicroseconds(60);
+            pullClkLow();
             releaseData();
-        } else {
-            pullDataLow();
         }
-        delayMicroseconds(60);
-        releaseClk();
-        delayMicroseconds(60);
-        pullClkLow();
-        releaseData();
     }
 
     if (!waitForLineState(PIN_IEC_DATA, false, 2000)) {
         return false;
     }
+
+    delayMicroseconds(100); // Standard T_BB inter-byte hold before next releaseClk()
     return true;
 }
 
@@ -442,36 +464,35 @@ bool IRAM_ATTR IecBus::burstSendByte(uint8_t value) {
         }
     }
 
-    noInterrupts();
+    {
+        IrqLock lck;
+        // Shift out 8 bits MSB-first (C128 CIA1 hardware shift register clocks MSB first!)
+        for (int8_t bit = 7; bit >= 0; bit--) {
+            // Pull SRQ low (falling edge prepares bit)
+            GPES = (1 << PIN_IEC_SRQ);
+            GPOC = (1 << PIN_IEC_SRQ);
 
-    // Shift out 8 bits MSB-first (C128 CIA1 hardware shift register clocks MSB first!)
-    for (int8_t bit = 7; bit >= 0; bit--) {
-        // Pull SRQ low (falling edge prepares bit)
-        GPES = (1 << PIN_IEC_SRQ);
-        GPOC = (1 << PIN_IEC_SRQ);
+            // Set DATA line according to bit
+            if ((value >> bit) & 0x01) {
+                GPEC = (1 << PIN_IEC_DATA); // Release DATA high
+            } else {
+                GPES = (1 << PIN_IEC_DATA); // Pull DATA low
+                GPOC = (1 << PIN_IEC_DATA);
+            }
 
-        // Set DATA line according to bit
-        if ((value >> bit) & 0x01) {
-            GPEC = (1 << PIN_IEC_DATA); // Release DATA high
-        } else {
-            GPES = (1 << PIN_IEC_DATA); // Pull DATA low
-            GPOC = (1 << PIN_IEC_DATA);
+            uint32_t t0 = ESP.getCycleCount();
+            while ((uint32_t)(ESP.getCycleCount() - t0) < halfClockCycles) {}
+
+            // Release SRQ high (rising edge latches bit into C128 CIA1 SP!)
+            GPEC = (1 << PIN_IEC_SRQ);
+
+            t0 = ESP.getCycleCount();
+            while ((uint32_t)(ESP.getCycleCount() - t0) < halfClockCycles) {}
         }
 
-        uint32_t t0 = ESP.getCycleCount();
-        while ((uint32_t)(ESP.getCycleCount() - t0) < halfClockCycles) {}
-
-        // Release SRQ high (rising edge latches bit into C128 CIA1 SP!)
-        GPEC = (1 << PIN_IEC_SRQ);
-
-        t0 = ESP.getCycleCount();
-        while ((uint32_t)(ESP.getCycleCount() - t0) < halfClockCycles) {}
+        // Leave DATA released high after byte completion
+        GPEC = (1 << PIN_IEC_DATA);
     }
-
-    // Leave DATA released high after byte completion
-    GPEC = (1 << PIN_IEC_DATA);
-
-    interrupts();
     return true;
 }
 
@@ -516,33 +537,33 @@ bool IRAM_ATTR IecBus::burstReceiveSector(uint8_t* outSectorData) {
             }
         }
 
-        noInterrupts();
         uint8_t rxByte = 0;
+        {
+            IrqLock lck;
 
-        // Sample 8 bits MSB-first on each rising edge of SRQ driven by C128 CIA1
-        for (int8_t bit = 7; bit >= 0; bit--) {
-            // Wait for SRQ falling edge
-            waitStart = ESP.getCycleCount();
-            while ((GPI & (1 << PIN_IEC_SRQ)) != 0) {
-                if ((uint32_t)(ESP.getCycleCount() - waitStart) > timeoutCycles) {
-                    interrupts();
-                    return false;
+            // Sample 8 bits MSB-first on each rising edge of SRQ driven by C128 CIA1
+            for (int8_t bit = 7; bit >= 0; bit--) {
+                // Wait for SRQ falling edge
+                waitStart = ESP.getCycleCount();
+                while ((GPI & (1 << PIN_IEC_SRQ)) != 0) {
+                    if ((uint32_t)(ESP.getCycleCount() - waitStart) > timeoutCycles) {
+                        interrupts();
+                        return false;
+                    }
                 }
-            }
-            // Wait for SRQ rising edge (data valid)
-            waitStart = ESP.getCycleCount();
-            while ((GPI & (1 << PIN_IEC_SRQ)) == 0) {
-                if ((uint32_t)(ESP.getCycleCount() - waitStart) > timeoutCycles) {
-                    interrupts();
-                    return false;
+                // Wait for SRQ rising edge (data valid)
+                waitStart = ESP.getCycleCount();
+                while ((GPI & (1 << PIN_IEC_SRQ)) == 0) {
+                    if ((uint32_t)(ESP.getCycleCount() - waitStart) > timeoutCycles) {
+                        interrupts();
+                        return false;
+                    }
                 }
-            }
-            if ((GPI & (1 << PIN_IEC_DATA)) != 0) {
-                rxByte |= (1 << bit);
+                if ((GPI & (1 << PIN_IEC_DATA)) != 0) {
+                    rxByte |= (1 << bit);
+                }
             }
         }
-
-        interrupts();
         outSectorData[i] = rxByte;
     }
 

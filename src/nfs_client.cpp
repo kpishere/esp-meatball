@@ -228,36 +228,39 @@ bool NfsClient::hasD81Extension(const char* name) {
 }
 
 void NfsClient::begin(const char* serverHost, const char* exportPath, const char* imageName) {
+    memset(serverHost_, 0, sizeof(serverHost_));
+    memset(exportPath_, 0, sizeof(exportPath_));
+    memset(imageName_, 0, sizeof(imageName_));
     strncpy(serverHost_, serverHost, sizeof(serverHost_) - 1);
     strncpy(exportPath_, exportPath, sizeof(exportPath_) - 1);
     strncpy(imageName_, imageName, sizeof(imageName_) - 1);
+
+    Serial.printf("[NFS] Mounting host='%s' export='%s' img='%s'\n",
+        serverHost_, exportPath_, imageName_);
 
     mountPort_ = 0;
     nfsPort_ = 0;
     exportFh_.clear();
     imageFh_.clear();
 
-    if (!WiFi.hostByName(serverHost_, serverIp_)) {
+    if (!WiFi.hostByName(serverHost_, serverIp_) || serverIp_ == IPAddress(0, 0, 0, 0)) {
         state_ = NfsState::ERROR;
         reactor_.postEvent(EventType::NFS_ERROR, 1);
         return;
     }
 
-    udp_.close();
-    if (!udp_.listen(0)) {
+    udp_.stop();
+    if (!udp_.begin(15810)) {
         state_ = NfsState::ERROR;
         reactor_.postEvent(EventType::NFS_ERROR, 2);
         return;
     }
 
-    udp_.onPacket([this](AsyncUDPPacket& packet) {
-        this->onPacketReceived(packet);
-    });
-
     retryCount_ = 0;
     state_ = NfsState::RESOLVING_MOUNT_PORT;
     sendPortmapGetPort(MOUNT_PROG, MOUNT_VERS);
 }
+
 
 bool NfsClient::selectImage(const char* imageName) {
     if (exportFh_.len == 0 || nfsPort_ == 0) return false;
@@ -320,7 +323,20 @@ bool NfsClient::writeAsync(uint32_t fileOffset, uint32_t length, const uint8_t* 
 }
 
 void NfsClient::tick() {
-    if (state_ == NfsState::UNINITIALIZED || state_ == NfsState::READY || state_ == NfsState::ERROR) {
+    if (state_ == NfsState::UNINITIALIZED) {
+        return;
+    }
+
+    int pktSize = udp_.parsePacket();
+    if (pktSize > 0) {
+        uint8_t rxBuf[1024];
+        int n = udp_.read(rxBuf, sizeof(rxBuf));
+        if (n > 0) {
+            processIncomingPacket(rxBuf, static_cast<size_t>(n));
+        }
+    }
+
+    if (state_ == NfsState::READY || state_ == NfsState::ERROR) {
         return;
     }
 
@@ -337,7 +353,9 @@ void NfsClient::tick() {
                                   ? PMAP_PORT
                                   : (state_ == NfsState::MOUNTING_EXPORT ? mountPort_ : nfsPort_);
         if (lastTxLen_ > 0 && targetPort > 0) {
-            udp_.writeTo(lastTxPacket_, lastTxLen_, serverIp_, targetPort);
+            udp_.beginPacket(serverIp_, targetPort);
+            udp_.write(lastTxPacket_, lastTxLen_);
+            udp_.endPacket();
             lastTxMs_ = now;
         }
     }
@@ -348,7 +366,9 @@ void NfsClient::transmitPacket(uint16_t port, const uint8_t* data, size_t len) {
     memcpy(lastTxPacket_, data, len);
     lastTxLen_ = len;
     lastTxMs_ = millis();
-    udp_.writeTo(lastTxPacket_, lastTxLen_, serverIp_, port);
+    udp_.beginPacket(serverIp_, port);
+    udp_.write(lastTxPacket_, lastTxLen_);
+    udp_.endPacket();
 }
 
 void NfsClient::sendPortmapGetPort(uint32_t program, uint32_t version) {
@@ -430,8 +450,8 @@ void NfsClient::sendWriteRequest() {
     if (w.ok()) transmitPacket(nfsPort_, pkt, w.size());
 }
 
-void NfsClient::onPacketReceived(AsyncUDPPacket& packet) {
-    XdrReader r(packet.data(), packet.length());
+void NfsClient::processIncomingPacket(const uint8_t* data, size_t len) {
+    XdrReader r(data, len);
     uint32_t xid = r.getU32();
     uint32_t msgType = r.getU32();
     if (!r.ok() || xid != pendingXid_ || msgType != RPC_REPLY) return;

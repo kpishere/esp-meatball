@@ -31,6 +31,12 @@ enum class IecProtocolState : uint8_t {
 // ============================================================================
 // Delegate Interface implemented by Drive1581
 // ============================================================================
+enum class IecReadResult : uint8_t {
+    BYTE_READY,   // Valid byte placed in outByte
+    WAIT_ASYNC,   // Async NFS read in flight -> keep CLK held LOW & yield
+    END_OR_ERROR  // EOF reached or file not found -> abort TALK
+};
+
 class IecDeviceDelegate {
 public:
     virtual ~IecDeviceDelegate() = default;
@@ -38,7 +44,7 @@ public:
     virtual void onIecOpen(uint8_t channel) = 0;
     virtual void onIecClose(uint8_t channel) = 0;
     virtual bool onIecWriteByte(uint8_t channel, uint8_t byte, bool eoi) = 0;
-    virtual bool onIecReadByte(uint8_t channel, uint8_t& outByte, bool& outEoi) = 0;
+    virtual IecReadResult onIecReadByte(uint8_t channel, uint8_t& outByte, bool& outEoi) = 0;
 
     // 1581 Burst Mode Delegate Hooks
     virtual bool onBurstPrepareRead(uint8_t track, uint8_t sector, uint8_t count) = 0;
@@ -59,6 +65,8 @@ public:
 
     // Tier 1: Non-blocking Reactor Poll
     void poll();
+    bool isIdle() const { return _state == IecProtocolState::BUS_IDLE && !_atnPending; }
+    bool isWaitingTalk() const { return _state == IecProtocolState::TALK_DATA_LOOP; }
 
     // Tier 2: Burst Mode Critical Section Primitives
     // Sends a 256-byte sector via SRQ fast serial shift clock + DATA

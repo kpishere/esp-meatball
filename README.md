@@ -30,9 +30,16 @@ A scaffolded PlatformIO + Arduino project implementing a **two-tier Reactor kern
 Once flashed, configure Wi-Fi and NFS directly from your C64 or C128:
 
 ```basic
-OPEN 15,8,15
-PRINT#15,"WIFI:MySSID,MyPassword"
-PRINT#15,"NFS:192.168.1.50,/exports/c64"
-PRINT#15,"MOUNT:GAMES.D81"
-CLOSE 15
+;press SHIFT + C= first if your path has lowercase letters
+OPEN 15,8,15:PRINT#15,"WIFI:MySSID,MyPassword":CLOSE15
+OPEN 15,8,15,"NFS:192.168.2.X,/exports/c64":CLOSE 15
+OPEN 15,8,15,"MOUNT:games.d81":CLOSE 15
+OPEN 15,8,15,"NEWD81:work.d81,MYDISK,01":CLOSE 15
+
+LOAD"$:*.D81",8
+LIST
+LOAD"PROGRAM",8,1
+
+10 OPEN 15,8,15:INPUT#15,E,E$,T,S:PRINT E;E$;T;S:CLOSE 15
+RUN
 ```

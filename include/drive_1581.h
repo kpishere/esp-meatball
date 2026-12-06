@@ -35,6 +35,7 @@ class Drive1581 : public IecDeviceDelegate, public ISectorStorage {
     Drive1581(KernelReactor& reactor, IecBus& iecBus, NfsClient& nfsClient);
 
     void begin();
+    void poll();
     bool loadConfig();
     bool saveConfig();
 
@@ -45,7 +46,7 @@ class Drive1581 : public IecDeviceDelegate, public ISectorStorage {
     void onIecOpen(uint8_t channel) override;
     void onIecClose(uint8_t channel) override;
     bool onIecWriteByte(uint8_t channel, uint8_t byte, bool eoi) override;
-    bool onIecReadByte(uint8_t channel, uint8_t& outByte, bool& outEoi) override;
+    IecReadResult onIecReadByte(uint8_t channel, uint8_t& outByte, bool& outEoi) override;
 
     // 1581 Burst Mode Delegate Overrides
     bool onBurstPrepareRead(uint8_t track, uint8_t sector, uint8_t count) override;
@@ -68,6 +69,8 @@ private:
     size_t cmdLen_ = 0;
     char statusStr_[96] = "73,CBM DOS V10 1581 NFS,00,00\r";
     size_t statusPos_ = 0;
+    char statusTxBuf_[64] = {0};
+    size_t statusTxLen_ = 0;
 
     // Channel 0/1 filename buffer
     bool channelOpen_[16] = {false};
@@ -97,7 +100,11 @@ private:
     uint8_t burstSector_ = 0;
     uint8_t burstRemaining_ = 0;
     uint8_t burstInterleave_ = 1;
-    
+
+    // For Wifi delays
+    bool deferredSectorRead_ = false;
+    bool deferredDirRead_ = false;
+
     void parseChannel15Command(const uint8_t* rawCmd, size_t len);
     void startNewD81Provisioning(const char* args);
     void advanceNewD81Provisioning();
