@@ -157,12 +157,12 @@ void IecBus::poll() {
         }
 
         case IecProtocolState::TURNAROUND_TO_TALK: {
+            releaseData();
             if (!waitForLineState(PIN_IEC_CLK, true, 5000)) {
                 _state = IecProtocolState::BUS_ERROR_TIMEOUT;
                 break;
             }
-            releaseData();          // 1. Hand DATA ownership back to C64 first
-            // 3. Explicitly wait for C64 to acknowledge by pulling DATA LOW!
+            // Wait for the C64 to acknowledge the turnaround by pulling DATA low.
             if (!waitForLineState(PIN_IEC_DATA, false, 2000)) {
                 _state = IecProtocolState::BUS_ERROR_TIMEOUT;
                 break;
