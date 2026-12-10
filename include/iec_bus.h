@@ -45,6 +45,7 @@ public:
     virtual void onIecClose(uint8_t channel) = 0;
     virtual bool onIecWriteByte(uint8_t channel, uint8_t byte, bool eoi) = 0;
     virtual IecReadResult onIecReadByte(uint8_t channel, uint8_t& outByte, bool& outEoi) = 0;
+    virtual bool isDeviceBusy() const { return false; }
 
     // 1581 Burst Mode Delegate Hooks
     virtual bool onBurstPrepareRead(uint8_t track, uint8_t sector, uint8_t count) = 0;
@@ -66,7 +67,10 @@ public:
     // Tier 1: Non-blocking Reactor Poll
     void poll();
     bool isIdle() const { return _state == IecProtocolState::BUS_IDLE && !_atnPending; }
-    bool isWaitingTalk() const { return _state == IecProtocolState::TALK_DATA_LOOP; }
+    bool isWaitingTalk() const {     
+        return _state == IecProtocolState::TALK_DATA_LOOP ||
+               _state == IecProtocolState::TURNAROUND_TO_TALK;
+    }
 
     // Tier 2: Burst Mode Critical Section Primitives
     // Sends a 256-byte sector via SRQ fast serial shift clock + DATA

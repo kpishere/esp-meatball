@@ -43,7 +43,9 @@ void convertPetsciiPayloadToAscii(char* str) {
 
 Drive1581::Drive1581(KernelReactor& reactor, IecBus& iecBus, NfsClient& nfsClient)
     : reactor_(reactor), iecBus_(iecBus), nfsClient_(nfsClient), dos_() {
-    memset(openNameBuf_, 0, sizeof(openNameBuf_));
+        memset(openNameBuf_, 0, sizeof(openNameBuf_));
+        memset(channelOpen_, 0, sizeof(channelOpen_));
+        memset(openNameLen_, 0, sizeof(openNameLen_));
 }
 
 void Drive1581::begin() {
@@ -59,12 +61,54 @@ void Drive1581::begin() {
 }
 
 void Drive1581::poll() {
-    if (deferredSectorRead_ && (iecBus_.isIdle() || iecBus_.isWaitingTalk())) {
+    // 1. Strict BUS_IDLE: Safe to start deferred commands, opens, and closes
+    //    (Guarantees 0x3F UNLISTEN has finished and ATN is back HIGH)
+    if (iecBus_.isIdle()) {
+        if (cmdPending_) {
+            cmdPending_ = false;
+            Serial.printf("[CMD15] len=%u cmd='%s'\n", cmdLen_, cmdBuf_);
+            parseChannel15Command(reinterpret_cast<const uint8_t*>(cmdBuf_), cmdLen_);
+            cmdLen_ = 0;
+        }
+
+        if (pendingCloseMask_ != 0) {
+            for (uint8_t ch = 0; ch < 15; ++ch) {
+                if (pendingCloseMask_ & (1U << ch)) {
+                    pendingCloseMask_ &= ~(1U << ch);
+                    dos_.closeChannel(ch);
+                    break;
+                }
+            }
+        }
+
+        if (!dos_.isBusy() && pendingOpenMask_ != 0) {
+            for (uint8_t ch = 0; ch < 15; ++ch) {
+                if (pendingOpenMask_ & (1U << ch)) {
+                    pendingOpenMask_ &= ~(1U << ch);
+                    bool isWrite = (ch == 1) || (strstr(openNameBuf_[ch], ",W") != nullptr);
+                    channelOpen_[ch] = dos_.openChannel(ch, openNameBuf_[ch], isWrite);
+                    openNameLen_[ch] = 0;
+                    break; // Process one channel per poll() to keep loop latency tiny
+                }
+            }
+        }
+    }
+
+    // 2. Non-blocking async NFS pump: Safe even while holding CLK low in TALK_DATA_LOOP
+    bool canNet = iecBus_.isIdle() || iecBus_.isWaitingTalk() || dos_.isBusy();
+
+    if (deferredSectorRead_ && nfsClient_.isReady() && canNet) {
         deferredSectorRead_ = false;
         uint32_t offset = (static_cast<uint32_t>(activeTrack_ - 1) * 40U + activeSector_) * 256U;
         nfsClient_.readAsync(offset, 256, sectorBuf_);
-    }
-    if (deferredDirRead_ && (iecBus_.isIdle() || iecBus_.isWaitingTalk())) {
+    } else if (deferredSectorWrite_ && nfsClient_.isReady() && canNet) {
+        deferredSectorWrite_ = false;
+        uint32_t offset = (static_cast<uint32_t>(activeTrack_ - 1) * 40U + activeSector_) * 256U;
+        Serial.printf("[NFS WR] T=%u S=%u off=0x%X b0=%02X b1=%02X b2=%02X\n",
+            activeTrack_, activeSector_, offset, sectorBuf_[0], sectorBuf_[1], sectorBuf_[2]);
+
+        nfsClient_.writeAsync(offset, 256, sectorBuf_);
+    } else if (deferredDirRead_ && nfsClient_.isReady() && canNet) {
         deferredDirRead_ = false;
         nfsClient_.readDirAsync(0);
     }
@@ -78,13 +122,16 @@ bool Drive1581::requestSectorRead(uint8_t track, uint8_t sector) {
     activeSector_ = sector;
 
     // Defer UDP packet transmission until the active IEC ATN/LISTEN frame completes
-    if (!iecBus_.isIdle()) {
+    if (!iecBus_.isIdle() || !nfsClient_.isReady()) {
         deferredSectorRead_ = true;
         return true;
     }
 
     uint32_t offset = (static_cast<uint32_t>(track - 1) * 40U + sector) * 256U;
-    return nfsClient_.readAsync(offset, 256, sectorBuf_);
+    if (!nfsClient_.readAsync(offset, 256, sectorBuf_)) {
+        deferredSectorRead_ = true;
+    }
+    return true;
 }
 
 bool Drive1581::requestSectorWrite(uint8_t track, uint8_t sector, const uint8_t* data) {
@@ -94,8 +141,17 @@ bool Drive1581::requestSectorWrite(uint8_t track, uint8_t sector, const uint8_t*
     activeTrack_ = track;
     activeSector_ = sector;
     memcpy(sectorBuf_, data, 256);
+
+    if (!iecBus_.isIdle() || !nfsClient_.isReady()) {
+        deferredSectorWrite_ = true;
+        return true;
+    }
+
     uint32_t offset = (static_cast<uint32_t>(track - 1) * 40U + sector) * 256U;
-    return nfsClient_.writeAsync(offset, 256, sectorBuf_);
+    if (!nfsClient_.writeAsync(offset, 256, sectorBuf_)) {
+        deferredSectorWrite_ = true;
+    }
+    return true;
 }
 
 bool Drive1581::loadConfig() {
@@ -129,7 +185,7 @@ void Drive1581::handleReactorEvent(const ReactorEvent& ev) {
             break;
 
         case EventType::NFS_MOUNTED:
-            //Serial.printf("[NFS] Mounted! arg1=%u\n", ev.arg1);
+            Serial.printf("[NFS] Mounted! arg1=%u\n", ev.arg1);
             if (ev.arg1 == 1) {
                 // Image handle resolved -> mount Track 40 header & BAM
                 dos_.beginMountSystemTrack();
@@ -183,6 +239,11 @@ void Drive1581::handleReactorEvent(const ReactorEvent& ev) {
 
 void Drive1581::onIecOpen(uint8_t channel) {
     if (channel < 15) {
+        if (pendingCloseMask_ & (1U << channel)) {
+            pendingCloseMask_ &= ~(1U << channel);
+            dos_.closeChannel(channel);
+        }
+        pendingOpenMask_ &= ~(1U << channel);
         channelOpen_[channel] = false;
         openNameLen_[channel] = 0;
         openNameBuf_[channel][0] = '\0';
@@ -196,16 +257,22 @@ void Drive1581::onIecClose(uint8_t channel) {
     if (channel >= 15) return;
     channelOpen_[channel] = false;
     openNameLen_[channel] = 0;
+    pendingOpenMask_ &= ~(1U << channel);
     if (browseExportMode_ && channel == 0) {
         browseExportMode_ = false;
         return;
     }
-    dos_.closeChannel(channel);
+    pendingCloseMask_ |= (1U << channel);
 }
 
 bool Drive1581::onIecWriteByte(uint8_t channel, uint8_t byte, bool eoi) {
     if (channel >= 16) return false;
 
+    if (channel < 15 && (pendingCloseMask_ & (1U << channel))) {
+        pendingCloseMask_ &= ~(1U << channel);
+        dos_.closeChannel(channel);
+    }
+    
     // 1. Channel 15: CBM DOS / Wi-Fi / NFS Command Channel
     if (channel == 15) {
         if (cmdLen_ < sizeof(cmdBuf_) - 1) {
@@ -213,26 +280,31 @@ bool Drive1581::onIecWriteByte(uint8_t channel, uint8_t byte, bool eoi) {
             cmdBuf_[cmdLen_] = '\0';
         }
         if (eoi || byte == '\r') {
-            parseChannel15Command(reinterpret_cast<const uint8_t*>(cmdBuf_), cmdLen_);
-            cmdLen_ = 0;
+            cmdPending_ = true; // Keep cmdLen_ intact until poll() executes it!
         }
         return true;
     }
 
-    // 2. Channels 0-14: If channel is already open, stream file payload bytes (SAVE)
+    // 2. If OPEN was deferred via pendingOpenMask_, flush it now before streaming data bytes
+    if (channel < 15 && (pendingOpenMask_ & (1U << channel))) {
+        pendingOpenMask_ &= ~(1U << channel);
+        bool isWrite = (channel == 1) || (strstr(openNameBuf_[channel], ",W") != nullptr);
+        channelOpen_[channel] = dos_.openChannel(channel, openNameBuf_[channel], isWrite);
+        openNameLen_[channel] = 0;
+    }
+
+    // 3. Channels 0-14: If channel is already open, stream file payload bytes (SAVE)
     if (channelOpen_[channel]) {
         return dos_.writeNextByte(channel, byte);
     }
 
-    // 3. Otherwise, accumulate filename bytes during OPEN secondary address phase
+    // 4. Otherwise, accumulate filename bytes during OPEN secondary address phase
     if (openNameLen_[channel] < sizeof(openNameBuf_[0]) - 1) {
         openNameBuf_[channel][openNameLen_[channel]++] = static_cast<char>(byte);
         openNameBuf_[channel][openNameLen_[channel]] = '\0';
     }
 
     if (eoi) {
-        //Serial.printf("[DOS OPEN] ch=%u name='%s'\n", channel, openNameBuf_[channel]);
-
         // Special prefix "$:*.D81" or "$@" lists .D81 images in the NFS export
         if (channel == 0 &&
             (strncmp(openNameBuf_[0], "$:*.D81", 7) == 0 || strncmp(openNameBuf_[0], "$@", 2) == 0)) {
@@ -243,18 +315,33 @@ bool Drive1581::onIecWriteByte(uint8_t channel, uint8_t byte, bool eoi) {
             return true;
         }
 
-        // Channel 1 is standard CBM DOS SAVE; Channel 0 is LOAD; 2-14 depend on ",W" suffix
-        bool isWrite = (channel == 1) || (strstr(openNameBuf_[channel], ",W") != nullptr);
-        bool ok = dos_.openChannel(channel, openNameBuf_[channel], isWrite);
-        channelOpen_[channel] = ok;
-        openNameLen_[channel] = 0;
-        return ok;
+        // Defer dos_.openChannel() until UNLISTEN (0x3F) + ATN HIGH in Drive1581::poll()
+        pendingOpenMask_ |= (1U << channel);
+        return true;
     }
 
     return true;
 }
 
 IecReadResult Drive1581::onIecReadByte(uint8_t channel, uint8_t& outByte, bool& outEoi) {
+    if (channel < 15 && (pendingCloseMask_ & (1U << channel))) {
+        pendingCloseMask_ &= ~(1U << channel);
+        dos_.closeChannel(channel);
+    }
+
+    // Flush any deferred OPEN on channels 0-14 before reading the first byte!
+    if (channel < 15 && (pendingOpenMask_ & (1U << channel))) {
+        if (dos_.isBusy()) {
+            return IecReadResult::WAIT_ASYNC; // Hold CLK low until previous SAVE/FORMAT completes
+        }
+        Serial.printf("[RD OPEN] ch=%u name='%s' dosState=%d\n", channel, openNameBuf_[channel], (int)dos_.getState());
+
+        pendingOpenMask_ &= ~(1U << channel);
+        bool isWrite = (channel == 1) || (strstr(openNameBuf_[channel], ",W") != nullptr);
+        channelOpen_[channel] = dos_.openChannel(channel, openNameBuf_[channel], isWrite);
+        openNameLen_[channel] = 0;
+    }
+
     // 1. Channel 15: Stream CBM DOS ASCII error/status message
     if (channel == 15) {
         if (statusPos_ == 0) {

@@ -3,6 +3,9 @@
 volatile bool IecBus::_atnPending = false;
 volatile bool IecBus::_resetPending = false;
 
+static volatile uint8_t atnTraceBuf[16];
+static volatile uint8_t atnTraceIdx = 0;
+
 struct IrqLock {
     IrqLock()  { noInterrupts(); }
     ~IrqLock() { interrupts(); }
@@ -46,8 +49,11 @@ void IecBus::setDeviceId(uint8_t deviceId) {
 }
 
 void IRAM_ATTR IecBus::onAtnFallingISR() {
-    pullDataLow();
-    _atnPending = true;
+    if ((GPI & (1U << PIN_IEC_ATN)) == 0) {
+        _atnPending = true;
+        GPOC = (1U << PIN_IEC_DATA); // Drive DATA output register LOW
+        GPES = (1U << PIN_IEC_DATA); // Enable DATA output driver (pull DATA LOW)
+    }
 }
 
 void IRAM_ATTR IecBus::onResetFallingISR() {
@@ -57,8 +63,13 @@ void IRAM_ATTR IecBus::onResetFallingISR() {
 bool IecBus::waitForLineState(uint8_t pin, bool targetHigh, uint32_t timeoutUs) {
     uint32_t start = micros();
     while ((digitalRead(pin) == HIGH) != targetHigh) {
-        if (!targetHigh && pin != PIN_IEC_ATN && !readAtn() && _state != IecProtocolState::ATN_ACTIVE_RECV) {
-            return false;
+        if (pin != PIN_IEC_ATN) {
+            if (!readAtn() && _state != IecProtocolState::ATN_ACTIVE_RECV) {
+                return false;
+            }
+            if (readAtn() && _state == IecProtocolState::ATN_ACTIVE_RECV) {
+                return false;
+            }
         }
         if ((uint32_t)(micros() - start) > timeoutUs) {
             return false;
@@ -81,8 +92,10 @@ void IecBus::poll() {
         return;
     }
 
-    if (_atnPending || (_state == IecProtocolState::BUS_IDLE && !readAtn())) {
+    if (_state != IecProtocolState::ATN_ACTIVE_RECV && (_atnPending || !readAtn())) {
         _atnPending = false;
+        _isListener = false;
+        _isTalker = false;
         _burstRemaining = 0; // Abort any active burst on ATN
         releaseClk();
         releaseSrq();
@@ -93,10 +106,15 @@ void IecBus::poll() {
 
     switch (_state) {
         case IecProtocolState::BUS_IDLE:
+            if (readAtn() && !_atnPending) {
+                releaseData();
+                releaseClk();
+            }
             break;
 
         case IecProtocolState::ATN_ACTIVE_RECV: {
-            if (readAtn()) {
+            auto exitAtnState = [this]() {
+                _atnPending = false;
                 if (_isListener) {
                     _state = IecProtocolState::LISTEN_DATA_LOOP;
                 } else if (_isTalker) {
@@ -106,31 +124,28 @@ void IecBus::poll() {
                     releaseClk();
                     _state = IecProtocolState::BUS_IDLE;
                 }
+            };
+
+            if (readAtn()) {
+                exitAtnState();
                 break;
             }
 
             uint8_t cmdByte = 0;
             bool eoi = false;
+            _atnPending = false;
             if (receiveByte(cmdByte, eoi, true)) {
                 handleAtnCommandByte(cmdByte);
-                if (cmdByte == 0x3F || cmdByte == 0x5F || cmdByte >= 0x60) {
-                    waitForLineState(PIN_IEC_ATN, true, 1000);
-                }
-            } else if (readAtn()) {
-                if (_isListener) {
-                    _state = IecProtocolState::LISTEN_DATA_LOOP;
-                } else if (_isTalker) {
-                    _state = IecProtocolState::TURNAROUND_TO_TALK;
-                } else {
-                    releaseData();
-                    _state = IecProtocolState::BUS_IDLE;
-                }
+            } 
+            if (readAtn()) {
+                exitAtnState();
             }
             break;
         }
-
+    
         case IecProtocolState::LISTEN_DATA_LOOP: {
             if (!readAtn()) {
+                pullDataLow();
                 _state = IecProtocolState::ATN_ACTIVE_RECV;
                 break;
             }
@@ -141,14 +156,8 @@ void IecBus::poll() {
                 if (_delegate) {
                     _delegate->onIecWriteByte(_currentChannel, dataByte, eoi);
                 }
-                if (eoi) {
-                    // Check if onIecWriteByte triggered a U0 burst transfer state
-                    if (_state == IecProtocolState::LISTEN_DATA_LOOP) {
-                        _isListener = false;
-                        _state = IecProtocolState::BUS_IDLE;
-                    }
-                }
             } else if (!readAtn()) {
+                pullDataLow();
                 _state = IecProtocolState::ATN_ACTIVE_RECV;
             }
             break;
@@ -156,15 +165,17 @@ void IecBus::poll() {
 
         case IecProtocolState::TURNAROUND_TO_TALK: {
             if (!waitForLineState(PIN_IEC_CLK, true, 5000)) {
-                //Serial.println(F("[IEC] TURNAROUND TIMEOUT waiting for CLK HIGH"));
                 _state = IecProtocolState::BUS_ERROR_TIMEOUT;
                 break;
             }
             releaseData();          // 1. Hand DATA ownership back to C64 first
-            delayMicroseconds(20);  // 2. Let C64 pull DATA low
+            // 3. Explicitly wait for C64 to acknowledge by pulling DATA LOW!
+            if (!waitForLineState(PIN_IEC_DATA, false, 2000)) {
+                _state = IecProtocolState::BUS_ERROR_TIMEOUT;
+                break;
+            }
             pullClkLow();           // 3. Assert Talker CLK low
             delayMicroseconds(100); // 4. Standard T_DA turnaround hold (>= 80us)
-            //Serial.printf("[IEC] TALK START ch=%u\n", _currentChannel);
             _state = IecProtocolState::TALK_DATA_LOOP;
             break;
         }        
@@ -173,6 +184,7 @@ void IecBus::poll() {
             while (true) {
                 if (!readAtn()) {
                     releaseClk();
+                    pullDataLow();
                     _isTalker = false;
                     _state = IecProtocolState::ATN_ACTIVE_RECV;
                     break;
@@ -277,17 +289,15 @@ void IecBus::poll() {
         default:
             releaseClk();
             releaseData();
-            releaseSrq();
             _isListener = false;
             _isTalker = false;
-            _burstRemaining = 0;
             _state = IecProtocolState::BUS_IDLE;
             break;
     }
 }
 
 void IecBus::handleAtnCommandByte(uint8_t cmd) {
-    //Serial.printf("[IEC ATN] 0x%02X\n", cmd);
+    if (atnTraceIdx < 16) atnTraceBuf[atnTraceIdx++] = cmd;
 
     if (cmd == static_cast<uint8_t>(IecAtnCommand::UNLISTEN)) {
         _isListener = false;
@@ -296,7 +306,6 @@ void IecBus::handleAtnCommandByte(uint8_t cmd) {
     if (cmd == static_cast<uint8_t>(IecAtnCommand::UNTALK)) {
         _isTalker = false;
         releaseClk();
-        releaseData();
         return;
     }
 
@@ -336,13 +345,21 @@ void IecBus::handleAtnCommandByte(uint8_t cmd) {
             if (_delegate) _delegate->onIecOpen(channel);
         } else if (group == static_cast<uint8_t>(IecAtnCommand::CLOSE_BASE)) {
             if (_delegate) _delegate->onIecClose(channel);
-        }
+        }    
     }
 }
 
 bool IecBus::receiveByte(uint8_t& outByte, bool& outEoi, bool isAtnByte) {
     outByte = 0;
     outEoi = false;
+
+    // When ATN just fell, the C64 can take ~15-50us to pull CLK LOW.
+    // Wait for CLK to go LOW first so we don't falsely trigger on the pre-ATN HIGH state!
+    if (isAtnByte) {
+        if (!waitForLineState(PIN_IEC_CLK, false, 2000)) {
+            return false;
+        }
+    }
 
     if (!waitForLineState(PIN_IEC_CLK, true, 50000)) {
         return false;
@@ -353,6 +370,7 @@ bool IecBus::receiveByte(uint8_t& outByte, bool& outEoi, bool isAtnByte) {
     uint32_t eoiStart = micros();
     while (readClk()) {
         if (!isAtnByte && !readAtn()) return false;
+        if (isAtnByte && readAtn()) return false;
         if ((uint32_t)(micros() - eoiStart) > 200) {
             outEoi = true;
             pullDataLow();

@@ -41,6 +41,7 @@ class Drive1581 : public IecDeviceDelegate, public ISectorStorage {
 
     const DriveConfig& config() const { return cfg_; }
     void handleReactorEvent(const ReactorEvent& ev);
+    bool isDeviceBusy() const override { return dos_.isBusy(); }
 
     // Standard IEC Bus Delegate Overrides
     void onIecOpen(uint8_t channel) override;
@@ -63,6 +64,10 @@ private:
     NfsClient& nfsClient_;
     CbmDos1581 dos_;
     DriveConfig cfg_;
+    bool deferredSectorWrite_ = false;
+    bool cmdPending_ = false;
+    uint16_t pendingOpenMask_ = 0;   // Bitmask for channels 0-14 awaiting dos_.openChannel()
+    uint16_t pendingCloseMask_ = 0;  // Bitmask for channels 0-14 awaiting dos_.closeChannel()
 
     // Channel 15 command buffer & status string
     char cmdBuf_[128] = {0};

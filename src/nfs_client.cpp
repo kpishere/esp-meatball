@@ -311,6 +311,7 @@ bool NfsClient::readAsync(uint32_t fileOffset, uint32_t length, uint8_t* destBuf
 
 bool NfsClient::writeAsync(uint32_t fileOffset, uint32_t length, const uint8_t* srcBuffer) {
     if (state_ != NfsState::READY || imageFh_.len == 0 || srcBuffer == nullptr) {
+        Serial.printf("[NFS] writeAsync rejected state=%d\n", (int)state_);
         return false;
     }
     activeOffset_ = fileOffset;

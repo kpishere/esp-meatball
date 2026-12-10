@@ -50,6 +50,7 @@ enum class DosOpState : uint8_t {
     SAVE_CHECK_DIR,
     SAVE_FIND_FREE_SLOT,
     SAVE_WRITE_DATA,
+    SAVE_READ_DIR,
     SAVE_WRITE_DIR,
     SAVE_FLUSH_BAM1,
     SAVE_FLUSH_BAM2,
@@ -90,6 +91,26 @@ public:
     uint8_t getLastErrorCode() const { return _errCode; }
     const char* getStatusString();
 
+    bool isBusy() const {
+        return _state == DosOpState::NEW_WRITE_HEADER ||
+               _state == DosOpState::NEW_WRITE_BAM1 ||
+               _state == DosOpState::NEW_WRITE_BAM2 ||
+               _state == DosOpState::NEW_WRITE_DIR ||
+               _state == DosOpState::SAVE_CHECK_DIR ||
+               _state == DosOpState::SAVE_FIND_FREE_SLOT ||
+               _state == DosOpState::SAVE_WRITE_DIR ||
+               _state == DosOpState::SAVE_READ_DIR ||
+               _state == DosOpState::SAVE_FLUSH_BAM1 ||
+               _state == DosOpState::SAVE_FLUSH_BAM2 ||
+               _state == DosOpState::SCRATCH_WRITE_DIR ||
+               _state == DosOpState::RENAME_WRITE_DIR ||
+               _state == DosOpState::DIR_READ_SECTOR ||
+               _state == DosOpState::LOAD_FIND_DIR ||
+               _state == DosOpState::LOAD_READ_DATA
+               ;
+    }
+    DosOpState getState() { return _state; }
+    
 private:
     ISectorStorage* _storage;
     DosOpState _state;
@@ -101,7 +122,7 @@ private:
     bool _bam1Dirty;
     bool _bam2Dirty;
 
-    uint8_t _workBuf[256];
+    uint8_t _workBuf[384]; // 32 bytes per entry, 32 byte footer + 8 entries + 32 byte footer
     uint16_t _workIdx;
     uint16_t _workLen;
 
@@ -127,6 +148,14 @@ private:
     uint8_t _errSector;
     char _statusStr[48];
 
+    // Staging buffer for SAVE bytes arriving during async directory lookup
+    uint8_t _saveStageBuf[256];
+    uint16_t _saveStageLen = 0;
+    bool _saveClosePending = false;
+    bool _dirSectorInFlight = false;
+
+    void flushSaveStaging();
+    
     void setError(uint8_t code, uint8_t track = 0, uint8_t sector = 0);
     void parseFilename(const char* raw, CbmParsedFilename& out);
     bool matchWildcard(const char* pattern, const char* candidate);

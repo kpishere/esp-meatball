@@ -72,6 +72,7 @@ void setup() {
         Serial.printf("[WIFI] Connecting to saved SSID '%s'...\n", cfg.wifiSsid);
         WiFi.mode(WIFI_STA);
         WiFi.begin(cfg.wifiSsid, cfg.wifiPass);
+        WiFi.setSleepMode(WIFI_NONE_SLEEP);
     } else {
         Serial.println(F("[WIFI] No SSID saved. Send OPEN 15,8,15,\"WIFI:SSID,PASS\" from C64."));
     }
