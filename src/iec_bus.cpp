@@ -312,11 +312,13 @@ void IecBus::handleAtnCommandByte(uint8_t cmd) {
 
     if (cmd == static_cast<uint8_t>(IecAtnCommand::UNLISTEN)) {
         _isListener = false;
+        releaseData();
         return;
     }
     if (cmd == static_cast<uint8_t>(IecAtnCommand::UNTALK)) {
         _isTalker = false;
         releaseClk();
+        releaseData();
         return;
     }
 
