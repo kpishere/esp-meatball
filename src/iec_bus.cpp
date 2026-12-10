@@ -429,8 +429,8 @@ bool IecBus::sendByte(uint8_t byte, bool isEoi) {
             releaseClk();
             delayMicroseconds(60);
             pullClkLow();
-            releaseData();
         }
+        releaseData();
     }
 
     if (!waitForLineState(PIN_IEC_DATA, false, 2000)) {
