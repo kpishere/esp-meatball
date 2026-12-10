@@ -433,7 +433,7 @@ bool IecBus::sendByte(uint8_t byte, bool isEoi) {
         releaseData();
     }
 
-    if (!waitForLineState(PIN_IEC_DATA, false, 2000)) {
+    if (!waitForLineState(PIN_IEC_DATA, false, 50000)) {
         return false;
     }
 
