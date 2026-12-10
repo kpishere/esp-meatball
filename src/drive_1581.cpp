@@ -226,6 +226,26 @@ void Drive1581::handleReactorEvent(const ReactorEvent& ev) {
             }
             break;
 
+        case EventType::NFS_IO_FAILED:
+            deferredSectorRead_ = false;
+            deferredSectorWrite_ = false;
+            deferredDirRead_ = false;
+            if (static_cast<NfsIoOperation>(ev.arg1) == NfsIoOperation::DIRECTORY_READ) {
+                browseExportMode_ = false;
+                browseBasicLen_ = 0;
+                browseBasicPos_ = 0;
+                setStatus(74, "NFS DIRECTORY READ FAILED", 0,
+                          static_cast<uint8_t>(ev.arg2));
+            } else {
+                bool writeOperation =
+                    static_cast<NfsIoOperation>(ev.arg1) == NfsIoOperation::SECTOR_WRITE;
+                dos_.onStorageError(writeOperation);
+                provState_ = ImageProvisionState::IDLE;
+                setStatus(74, writeOperation ? "NFS WRITE FAILED" : "NFS READ FAILED",
+                          activeTrack_, activeSector_);
+            }
+            break;
+
         case EventType::NFS_ERROR:
             //Serial.printf("[NFS] Error code=%u\n", ev.arg1);
             provState_ = ImageProvisionState::IDLE;

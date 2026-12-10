@@ -87,6 +87,7 @@ public:
 
     void onSectorReadComplete(uint8_t track, uint8_t sector, const uint8_t* data);
     void onSectorWriteComplete(uint8_t track, uint8_t sector);
+    void onStorageError(bool writeOperation);
 
     uint8_t getLastErrorCode() const { return _errCode; }
     const char* getStatusString();

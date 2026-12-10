@@ -18,6 +18,7 @@ enum class EventType : uint8_t {
     NFS_DIR_LISTED,
     NFS_SECTOR_READY,
     NFS_SECTOR_WRITTEN,
+    NFS_IO_FAILED,
     NFS_ERROR
 };
 

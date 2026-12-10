@@ -1266,6 +1266,17 @@ void CbmDos1581::onSectorWriteComplete(uint8_t track, uint8_t sector)
     }
 }
 
+void CbmDos1581::onStorageError(bool writeOperation)
+{
+    _workIdx = 0;
+    _workLen = 0;
+    _eofReached = true;
+    _dirSectorInFlight = false;
+    _saveStageLen = 0;
+    _saveClosePending = false;
+    setError(writeOperation ? 25 : 20, _curTrack, _curSector);
+}
+
 void CbmDos1581::buildDirectoryHeaderBytes()
 {
     uint16_t idx = 0;
