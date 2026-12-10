@@ -129,6 +129,7 @@ private:
     // Standard IEC Bit-Bang Byte Primitives
     bool receiveByte(uint8_t& outByte, bool& outEoi, bool isAtnByte);
     bool sendByte(uint8_t byte, bool isEoi);
+    void enterAtnReceive();
     void handleAtnCommandByte(uint8_t cmd);
     bool waitForLineState(uint8_t pin, bool targetHigh, uint32_t timeoutUs);
 };

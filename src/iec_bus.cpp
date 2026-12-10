@@ -94,14 +94,7 @@ void IecBus::poll() {
 
     if (_state != IecProtocolState::ATN_ACTIVE_RECV && (_atnPending || !readAtn())) {
         _atnPending = false;
-        _isListener = false;
-        _isTalker = false;
-        _burstRemaining = 0; // Abort any active burst on ATN
-        releaseClk();
-        releaseSrq();
-        pullDataLow();
-        _state = IecProtocolState::ATN_ACTIVE_RECV;
-        _reactor.postEvent(EventType::IEC_ATN_ASSERTED, 0, 0);
+        enterAtnReceive();
     }
 
     switch (_state) {
@@ -183,10 +176,7 @@ void IecBus::poll() {
         case IecProtocolState::TALK_DATA_LOOP: {
             while (true) {
                 if (!readAtn()) {
-                    releaseClk();
-                    pullDataLow();
-                    _isTalker = false;
-                    _state = IecProtocolState::ATN_ACTIVE_RECV;
+                    enterAtnReceive();
                     break;
                 }
 
@@ -202,7 +192,17 @@ void IecBus::poll() {
                 }
 
                 if (res == IecReadResult::BYTE_READY) {
-                    if (!sendByte(outByte, isEoi) || isEoi) {
+                    if (!sendByte(outByte, isEoi)) {
+                        releaseClk();
+                        _isTalker = false;
+                        if (_atnPending || !readAtn()) {
+                            enterAtnReceive();
+                        } else {
+                            _state = IecProtocolState::BUS_ERROR_TIMEOUT;
+                        }
+                        break;
+                    }
+                    if (isEoi) {
                         releaseClk();
                         _isTalker = false;
                         _state = IecProtocolState::BUS_IDLE;
@@ -294,6 +294,17 @@ void IecBus::poll() {
             _state = IecProtocolState::BUS_IDLE;
             break;
     }
+}
+
+void IecBus::enterAtnReceive() {
+    _isListener = false;
+    _isTalker = false;
+    _burstRemaining = 0;
+    releaseClk();
+    releaseSrq();
+    pullDataLow();
+    _state = IecProtocolState::ATN_ACTIVE_RECV;
+    _reactor.postEvent(EventType::IEC_ATN_ASSERTED, 0, 0);
 }
 
 void IecBus::handleAtnCommandByte(uint8_t cmd) {
