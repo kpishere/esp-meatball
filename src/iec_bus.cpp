@@ -430,6 +430,7 @@ bool IecBus::sendByte(uint8_t byte, bool isEoi) {
             delayMicroseconds(60);
             pullClkLow();
         }
+        delayMicroseconds(60);
         releaseData();
     }
 
