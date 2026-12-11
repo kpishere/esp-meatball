@@ -24,10 +24,33 @@ public:
     }
 
     void onEvent(const ReactorEvent& event) {
-        debugLogPrintf("[REACTOR] type=%u arg1=%lu arg2=%lu",
-            static_cast<unsigned>(event.type),
+        debugLogPrintf("[REACTOR] type=%s arg1=%lu arg2=%lu",
+            eventTypeName(event.type),
             static_cast<unsigned long>(event.arg1),
             static_cast<unsigned long>(event.arg2));
+    }
+
+private:
+    static const char* eventTypeName(EventType type) {
+        switch (type) {
+            case EventType::NONE: return "NONE";
+            case EventType::IEC_ATN_ASSERTED: return "IEC_ATN_ASSERTED";
+            case EventType::IEC_RESET_ASSERTED: return "IEC_RESET_ASSERTED";
+            case EventType::IEC_COMMAND_RECEIVED: return "IEC_COMMAND_RECEIVED";
+            case EventType::IEC_ATN_RELEASED: return "IEC_ATN_RELEASED";
+            case EventType::IEC_BYTE_RECEIVED: return "IEC_BYTE_RECEIVED";
+            case EventType::IEC_CMD_RECEIVED: return "IEC_CMD_RECEIVED";
+            case EventType::WIFI_CONNECTED: return "WIFI_CONNECTED";
+            case EventType::WIFI_DISCONNECTED: return "WIFI_DISCONNECTED";
+            case EventType::NFS_MOUNTED: return "NFS_MOUNTED";
+            case EventType::NFS_IMAGE_CREATED: return "NFS_IMAGE_CREATED";
+            case EventType::NFS_DIR_LISTED: return "NFS_DIR_LISTED";
+            case EventType::NFS_SECTOR_READY: return "NFS_SECTOR_READY";
+            case EventType::NFS_SECTOR_WRITTEN: return "NFS_SECTOR_WRITTEN";
+            case EventType::NFS_IO_FAILED: return "NFS_IO_FAILED";
+            case EventType::NFS_ERROR: return "NFS_ERROR";
+        }
+        return "UNKNOWN";
     }
 };
 
