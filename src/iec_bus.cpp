@@ -49,10 +49,9 @@ void IecBus::setDeviceId(uint8_t deviceId) {
 }
 
 void IRAM_ATTR IecBus::onAtnFallingISR() {
-    if ((GPI & (1U << PIN_IEC_ATN)) == 0) {
+    if (!readAtn()) {
         _atnPending = true;
-        GPOC = (1U << PIN_IEC_DATA); // Drive DATA output register LOW
-        GPES = (1U << PIN_IEC_DATA); // Enable DATA output driver (pull DATA LOW)
+        pullDataLow();
     }
 }
 
@@ -483,15 +482,15 @@ bool IRAM_ATTR IecBus::burstSendByte(uint8_t value) {
     const uint32_t halfClockCycles = 12 * (F_CPU / 1000000UL); // 12 us (~41 kHz shift rate)
 
     // Handshake with C128 CIA1 Shift Register via CLK toggle
-    bool initialClk = (GPI & (1 << PIN_IEC_CLK)) != 0;
+    bool initialClk = readClk();
     uint32_t waitStart = ESP.getCycleCount();
     const uint32_t timeoutCycles = 50000UL * (F_CPU / 1000000UL);
 
-    while (((GPI & (1 << PIN_IEC_CLK)) != 0) == initialClk) {
+    while (readClk() == initialClk) {
         if ((uint32_t)(ESP.getCycleCount() - waitStart) > timeoutCycles) {
             return false;
         }
-        if ((GPI & (1 << PIN_IEC_ATN)) == 0) {
+        if (!readAtn()) {
             return false; // Host asserted ATN abort
         }
     }
@@ -501,29 +500,27 @@ bool IRAM_ATTR IecBus::burstSendByte(uint8_t value) {
         // Shift out 8 bits MSB-first (C128 CIA1 hardware shift register clocks MSB first!)
         for (int8_t bit = 7; bit >= 0; bit--) {
             // Pull SRQ low (falling edge prepares bit)
-            GPES = (1 << PIN_IEC_SRQ);
-            GPOC = (1 << PIN_IEC_SRQ);
+            pullSrqLow();
 
             // Set DATA line according to bit
             if ((value >> bit) & 0x01) {
-                GPEC = (1 << PIN_IEC_DATA); // Release DATA high
+                releaseData();
             } else {
-                GPES = (1 << PIN_IEC_DATA); // Pull DATA low
-                GPOC = (1 << PIN_IEC_DATA);
+                pullDataLow();
             }
 
             uint32_t t0 = ESP.getCycleCount();
             while ((uint32_t)(ESP.getCycleCount() - t0) < halfClockCycles) {}
 
             // Release SRQ high (rising edge latches bit into C128 CIA1 SP!)
-            GPEC = (1 << PIN_IEC_SRQ);
+            releaseSrq();
 
             t0 = ESP.getCycleCount();
             while ((uint32_t)(ESP.getCycleCount() - t0) < halfClockCycles) {}
         }
 
         // Leave DATA released high after byte completion
-        GPEC = (1 << PIN_IEC_DATA);
+        releaseData();
     }
     return true;
 }
@@ -553,18 +550,18 @@ bool IRAM_ATTR IecBus::burstReceiveSector(uint8_t* outSectorData) {
     const uint32_t timeoutCycles = 50000UL * (F_CPU / 1000000UL);
 
     // Release DATA and SRQ as inputs so C128 CIA1 can drive fast serial clock on SRQ
-    GPEC = (1 << PIN_IEC_DATA);
-    GPEC = (1 << PIN_IEC_SRQ);
+    releaseData();
+    releaseSrq();
 
     for (uint16_t i = 0; i < 256; i++) {
         // Toggle/Acknowledge readiness by waiting for C128 CLK handshake edge
-        bool initialClk = (GPI & (1 << PIN_IEC_CLK)) != 0;
+        bool initialClk = readClk();
         uint32_t waitStart = ESP.getCycleCount();
-        while (((GPI & (1 << PIN_IEC_CLK)) != 0) == initialClk) {
+        while (readClk() == initialClk) {
             if ((uint32_t)(ESP.getCycleCount() - waitStart) > timeoutCycles) {
                 return false;
             }
-            if ((GPI & (1 << PIN_IEC_ATN)) == 0) {
+            if (!readAtn()) {
                 return false;
             }
         }
@@ -577,7 +574,7 @@ bool IRAM_ATTR IecBus::burstReceiveSector(uint8_t* outSectorData) {
             for (int8_t bit = 7; bit >= 0; bit--) {
                 // Wait for SRQ falling edge
                 waitStart = ESP.getCycleCount();
-                while ((GPI & (1 << PIN_IEC_SRQ)) != 0) {
+                while (readSrq()) {
                     if ((uint32_t)(ESP.getCycleCount() - waitStart) > timeoutCycles) {
                         interrupts();
                         return false;
@@ -585,13 +582,13 @@ bool IRAM_ATTR IecBus::burstReceiveSector(uint8_t* outSectorData) {
                 }
                 // Wait for SRQ rising edge (data valid)
                 waitStart = ESP.getCycleCount();
-                while ((GPI & (1 << PIN_IEC_SRQ)) == 0) {
+                while (!readSrq()) {
                     if ((uint32_t)(ESP.getCycleCount() - waitStart) > timeoutCycles) {
                         interrupts();
                         return false;
                     }
                 }
-                if ((GPI & (1 << PIN_IEC_DATA)) != 0) {
+                if (readData()) {
                     rxByte |= (1 << bit);
                 }
             }
