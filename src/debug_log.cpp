@@ -50,7 +50,9 @@ void debugLogPrintln(const __FlashStringHelper* text) {
 }
 
 void flushDebugLog() {
-    while (!logLines.isEmpty()) {
+    uint32_t start = millis();
+
+    while (!logLines.isEmpty() && millis() - start < 10) {
         Serial.write(logLines.shift().text);
         Serial.write('\n');
     }
