@@ -408,7 +408,7 @@ bool IecBus::receiveByte(uint8_t& outByte, bool& outEoi, bool isAtnByte) {
     delayMicroseconds(100);
     releaseData();
     // this adds 300us delay
-    //Serial.printf("[IEC RX ch=%u eoi=%d] 0x%02X ('%c')\n", _currentChannel, eoiStart, outByte
+    // debugLogPrintf("[IEC RX ch=%u eoi=%d] 0x%02X ('%c')", _currentChannel, eoiStart, outByte
     //    , (outByte >= 32 && outByte < 127) ? outByte : '.');
     return true;
 }

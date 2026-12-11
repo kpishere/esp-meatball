@@ -1,4 +1,5 @@
 #include "drive_1581.h"
+#include "debug_log.h"
 #include <LittleFS.h>
 #include <ESP8266WiFi.h>
 #include <cstring>
@@ -50,10 +51,10 @@ Drive1581::Drive1581(KernelReactor& reactor, IecBus& iecBus, NfsClient& nfsClien
 
 void Drive1581::begin() {
     if (!LittleFS.begin()) {
-        //Serial.println(F("[FS] LittleFS mount failed, formatting..."));
+        // debugLogPrintln(F("[FS] LittleFS mount failed, formatting..."));
         LittleFS.format();
         if (!LittleFS.begin()) {
-            //Serial.println(F("[FS] LittleFS mount failed after format!"));
+            // debugLogPrintln(F("[FS] LittleFS mount failed after format!"));
         }
     }
     loadConfig();
@@ -66,7 +67,7 @@ void Drive1581::poll() {
     if (iecBus_.isIdle()) {
         if (cmdPending_) {
             cmdPending_ = false;
-            Serial.printf("[CMD15] len=%u cmd='%s'\n", cmdLen_, cmdBuf_);
+            debugLogPrintf("[CMD15] len=%u cmd='%s'", cmdLen_, cmdBuf_);
             parseChannel15Command(reinterpret_cast<const uint8_t*>(cmdBuf_), cmdLen_);
             cmdLen_ = 0;
         }
@@ -104,7 +105,7 @@ void Drive1581::poll() {
     } else if (deferredSectorWrite_ && nfsClient_.isReady() && canNet) {
         deferredSectorWrite_ = false;
         uint32_t offset = (static_cast<uint32_t>(activeTrack_ - 1) * 40U + activeSector_) * 256U;
-        Serial.printf("[NFS WR] T=%u S=%u off=0x%X b0=%02X b1=%02X b2=%02X\n",
+        debugLogPrintf("[NFS WR] T=%u S=%u off=0x%X b0=%02X b1=%02X b2=%02X",
             activeTrack_, activeSector_, offset, sectorBuf_[0], sectorBuf_[1], sectorBuf_[2]);
 
         nfsClient_.writeAsync(offset, 256, sectorBuf_);
@@ -185,7 +186,7 @@ void Drive1581::handleReactorEvent(const ReactorEvent& ev) {
             break;
 
         case EventType::NFS_MOUNTED:
-            Serial.printf("[NFS] Mounted! arg1=%u\n", ev.arg1);
+            debugLogPrintf("[NFS] Mounted! arg1=%u", ev.arg1);
             if (ev.arg1 == 1) {
                 // Image handle resolved -> mount Track 40 header & BAM
                 dos_.beginMountSystemTrack();
@@ -247,7 +248,7 @@ void Drive1581::handleReactorEvent(const ReactorEvent& ev) {
             break;
 
         case EventType::NFS_ERROR:
-            //Serial.printf("[NFS] Error code=%u\n", ev.arg1);
+            // debugLogPrintf("[NFS] Error code=%u", ev.arg1);
             provState_ = ImageProvisionState::IDLE;
             setStatus(74, "DRIVE NOT READY", 0, static_cast<uint8_t>(ev.arg1));
             break;
@@ -354,7 +355,7 @@ IecReadResult Drive1581::onIecReadByte(uint8_t channel, uint8_t& outByte, bool& 
         if (dos_.isBusy()) {
             return IecReadResult::WAIT_ASYNC; // Hold CLK low until previous SAVE/FORMAT completes
         }
-        Serial.printf("[RD OPEN] ch=%u name='%s' dosState=%d\n", channel, openNameBuf_[channel], (int)dos_.getState());
+        debugLogPrintf("[RD OPEN] ch=%u name='%s' dosState=%d", channel, openNameBuf_[channel], (int)dos_.getState());
 
         pendingOpenMask_ &= ~(1U << channel);
         bool isWrite = (channel == 1) || (strstr(openNameBuf_[channel], ",W") != nullptr);

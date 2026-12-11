@@ -4,6 +4,7 @@
 #include "iec_bus.h"
 #include "nfs_client.h"
 #include "drive_1581.h"
+#include "debug_log.h"
 
 // ============================================================================
 // Core Kernel & Subsystem Instances
@@ -20,9 +21,9 @@ static void dispatchReactorEvent(const ReactorEvent& ev, void* ctx) {
     Drive1581* drive = static_cast<Drive1581*>(ctx);
 
     if (ev.type == EventType::WIFI_CONNECTED) {
-        Serial.printf("[WIFI] Connected! IP: %s\n", WiFi.localIP().toString().c_str());
+        debugLogPrintf("[WIFI] Connected! IP: %s", WiFi.localIP().toString().c_str());
     } else if (ev.type == EventType::WIFI_DISCONNECTED) {
-        Serial.println(F("[WIFI] Disconnected."));
+        debugLogPrintln(F("[WIFI] Disconnected."));
     }
 
     // Forward all events (WIFI_CONNECTED, NFS_MOUNTED, NFS_SECTOR_READY, etc.)
@@ -38,7 +39,8 @@ static void dispatchReactorEvent(const ReactorEvent& ev, void* ctx) {
 void setup() {
     Serial.begin(115200);
     delay(100);
-    Serial.println(F("\n=== ESP8266 Commodore 1581 + Burst + NFSv3 Reactor ==="));
+    debugLogPrintln(F("\n=== ESP8266 Commodore 1581 + Burst + NFSv3 Reactor ==="));
+    flushDebugLog();
 
     // 1. Initialize lock-free Reactor event ring
     reactor.begin();
@@ -69,12 +71,12 @@ void setup() {
     // (Drive1581::handleReactorEvent will start NfsClient once WIFI_CONNECTED fires)
     const DriveConfig& cfg = drive1581.config();
     if (strlen(cfg.wifiSsid) > 0) {
-        Serial.printf("[WIFI] Connecting to saved SSID '%s'...\n", cfg.wifiSsid);
+        debugLogPrintf("[WIFI] Connecting to saved SSID '%s'...", cfg.wifiSsid);
         WiFi.mode(WIFI_STA);
         WiFi.begin(cfg.wifiSsid, cfg.wifiPass);
         WiFi.setSleepMode(WIFI_NONE_SLEEP);
     } else {
-        Serial.println(F("[WIFI] No SSID saved. Send OPEN 15,8,15,\"WIFI:SSID,PASS\" from C64."));
+        debugLogPrintln(F("[WIFI] No SSID saved. Send OPEN 15,8,15,\"WIFI:SSID,PASS\" from C64."));
     }
 }
 
@@ -90,6 +92,8 @@ void loop() {
     
     // Tier 1: Drain lock-free Reactor event queue into Drive1581
     reactor.poll(dispatchReactorEvent, &drive1581);
+
+    flushDebugLog();
 
     // Yield to ESP8266 lwIP background Wi-Fi/network tasks (prevents WDT reset)
     yield();

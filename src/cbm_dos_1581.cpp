@@ -1,4 +1,5 @@
 #include "cbm_dos_1581.h"
+#include "debug_log.h"
 #include <string.h>
 #include <stdio.h>
 #include <ctype.h>
@@ -563,7 +564,7 @@ bool CbmDos1581::openChannel(uint8_t channel, const char *rawFilename, bool isWr
     // Do not clobber an active background SAVE write-back (data -> dir -> BAM)
     if (_state != DosOpState::IDLE && _state != DosOpState::ERROR_STATE)
     {
-        Serial.printf("[OPEN REJECT] ch=%u name='%s' state=%d\n", channel, rawFilename, (int)_state);
+        debugLogPrintf("[OPEN REJECT] ch=%u name='%s' state=%d", channel, rawFilename, (int)_state);
 
         setError(74);
         return false;
@@ -578,7 +579,7 @@ bool CbmDos1581::openChannel(uint8_t channel, const char *rawFilename, bool isWr
     _workIdx = 0;
     _workLen = 0;
 
-    Serial.printf("[OPEN] ch=%u name='%s' state=%d\n", channel, rawFilename, (int)_state);
+    debugLogPrintf("[OPEN] ch=%u name='%s' state=%d", channel, rawFilename, (int)_state);
 
     if (_parsedName.isDirectory && !isWrite)
     {
@@ -616,7 +617,7 @@ bool CbmDos1581::openChannel(uint8_t channel, const char *rawFilename, bool isWr
 void CbmDos1581::closeChannel(uint8_t channel)
 {
     (void)channel;
-    Serial.printf("[DOS CLOSE] ch=%u state=%d stage=%u blocks=%u\n",
+    debugLogPrintf("[DOS CLOSE] ch=%u state=%d stage=%u blocks=%u",
         channel, (int)_state, _saveStageLen, _blocksWritten);
 
     if (_state == DosOpState::SAVE_CHECK_DIR || _state == DosOpState::SAVE_FIND_FREE_SLOT)
@@ -768,7 +769,7 @@ void CbmDos1581::onSectorReadComplete(uint8_t track, uint8_t sector, const uint8
             break;
 
         case DosOpState::DIR_READ_SECTOR: {
-            Serial.printf("[DIR SEC] T=%u S=%u next=%u/%u\n", track, sector, data[0], data[1]);
+            debugLogPrintf("[DIR SEC] T=%u S=%u next=%u/%u", track, sector, data[0], data[1]);
 
             _dirSectorInFlight = false;
             _nextTrack = data[0];
@@ -856,7 +857,7 @@ void CbmDos1581::onSectorReadComplete(uint8_t track, uint8_t sector, const uint8
 
         case DosOpState::SAVE_READ_DIR:
         {
-            //Serial.println(F("[DOS] SAVE reading dir"));
+            // debugLogPrintln(F("[DOS] SAVE reading dir"));
             memcpy(_workBuf, data, 256);
             if (_activeEntry.dirTrack == 40 && _activeEntry.dirSector == 3 && _workBuf[0] == 0 && _workBuf[1] == 0)
             {
@@ -1163,7 +1164,7 @@ void CbmDos1581::onSectorWriteComplete(uint8_t track, uint8_t sector)
     switch (_state)
     {
         case DosOpState::SAVE_WRITE_DIR:
-            Serial.println(F("[DOS] SAVE writing dir"));
+            debugLogPrintln(F("[DOS] SAVE writing dir"));
             _state = DosOpState::SAVE_READ_DIR;
             _storage->requestSectorRead(_activeEntry.dirTrack, _activeEntry.dirSector);
             break;
@@ -1183,7 +1184,7 @@ void CbmDos1581::onSectorWriteComplete(uint8_t track, uint8_t sector)
             }
             else
             {
-                Serial.println(F("[DOS BAM1] SAVE idle"));
+                debugLogPrintln(F("[DOS BAM1] SAVE idle"));
                 _state = DosOpState::IDLE;
             }
             break;
@@ -1196,7 +1197,7 @@ void CbmDos1581::onSectorWriteComplete(uint8_t track, uint8_t sector)
             }
             else
             {
-                Serial.println(F("[DOS BAM2] SAVE idle"));
+                debugLogPrintln(F("[DOS BAM2] SAVE idle"));
                 _state = DosOpState::IDLE;
             }
             break;
@@ -1242,7 +1243,7 @@ void CbmDos1581::onSectorWriteComplete(uint8_t track, uint8_t sector)
             break;
 
         case DosOpState::NEW_WRITE_DIR:
-            Serial.println(F("[DOS] FORMAT complete"));
+            debugLogPrintln(F("[DOS] FORMAT complete"));
             setError(0);
             _state = DosOpState::IDLE;
             break;

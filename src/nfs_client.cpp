@@ -1,4 +1,5 @@
 #include "nfs_client.h"
+#include "debug_log.h"
 #include <ESP8266WiFi.h>
 #include <cstring>
 
@@ -236,7 +237,7 @@ void NfsClient::begin(const char* serverHost, const char* exportPath, const char
     strncpy(exportPath_, exportPath, sizeof(exportPath_) - 1);
     strncpy(imageName_, imageName, sizeof(imageName_) - 1);
 
-    Serial.printf("[NFS] Mounting host='%s' export='%s' img='%s'\n",
+    debugLogPrintf("[NFS] Mounting host='%s' export='%s' img='%s'",
         serverHost_, exportPath_, imageName_);
 
     mountPort_ = 0;
@@ -314,7 +315,7 @@ bool NfsClient::readAsync(uint32_t fileOffset, uint32_t length, uint8_t* destBuf
 
 bool NfsClient::writeAsync(uint32_t fileOffset, uint32_t length, const uint8_t* srcBuffer) {
     if (state_ != NfsState::READY || imageFh_.len == 0 || srcBuffer == nullptr) {
-        Serial.printf("[NFS] writeAsync rejected state=%d\n", (int)state_);
+        debugLogPrintf("[NFS] writeAsync rejected state=%d", (int)state_);
         return false;
     }
     activeOffset_ = fileOffset;
