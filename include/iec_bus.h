@@ -211,7 +211,7 @@ private:
     uint32_t _stateActivityUs = 0;
     IecChannel _channels[16]{};
     static volatile EventsPending _pendingIsr;
-    IecProtocolState _state = IecProtocolState::BUS_IDLE;
+    IecProtocolState _state = IecProtocolState::BUS_ERROR_TIMEOUT;
    
     // Tx substate
     IecTalkSubState _talkSubState = IecTalkSubState::FETCH_NEXT_BYTE;

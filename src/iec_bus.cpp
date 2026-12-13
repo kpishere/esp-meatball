@@ -27,7 +27,6 @@ IecBus::IecBus(KernelReactor& reactor, uint8_t deviceId)
 
 void IecBus::begin(IecDeviceDelegate* delegate) {
     _delegate = delegate;
-    _state    = IecProtocolState::BUS_IDLE;
 
     // 1. Ensure all open-collector pins are strictly released (Hi-Z input, output latch 0)
     pinMode(PIN_IEC_ATN, INPUT_PULLUP);
@@ -39,6 +38,11 @@ void IecBus::begin(IecDeviceDelegate* delegate) {
     releaseClk();
     releaseData();
     releaseSrq();
+
+    // Enter BUS_ERROR_TIMEOUT cleanly: releases lines, starts 10ms cooldown timer,
+    // and lets poll() transition smoothly to BUS_IDLE once isBusClear() is true
+    _state = IecProtocolState::BUS_ERROR_TIMEOUT;
+    this->stateToErrorTimeout();
 
     // 2. Attach interrupts
     attachInterrupt(digitalPinToInterrupt(PIN_IEC_ATN), IecBus::onAtnChangeISR, CHANGE);
