@@ -13,6 +13,7 @@ struct DriveConfig {
     char nfsExport[96]   = {0};
     char imageName[64]   = "DEFAULT.D81";
     uint8_t deviceNumber = 8;
+    bool debugLogging    = false; // Persisted in LittleFS config; toggled via DEBUG:ON / DEBUG:OFF
 };
 
 enum class ImageProvisionState : uint8_t {
@@ -41,50 +42,43 @@ class Drive1581 : public IecDeviceDelegate, public ISectorStorage {
 
     const DriveConfig& config() const { return cfg_; }
     void handleReactorEvent(const ReactorEvent& ev);
-    bool isDeviceBusy() const override { return dos_.isBusy(); }
-
-    // Standard IEC Bus Delegate Overrides
-    void onIecOpen(uint8_t channel) override;
-    void onIecClose(uint8_t channel) override;
-    bool onIecWriteByte(uint8_t channel, uint8_t byte, bool eoi) override;
-    IecReadResult onIecReadByte(uint8_t channel, uint8_t& outByte, bool& outEoi) override;
-
-    // 1581 Burst Mode Delegate Overrides
-    bool onBurstPrepareRead(uint8_t track, uint8_t sector, uint8_t count) override;
-    const uint8_t* onBurstFetchNextSector(uint8_t& outStatus) override;
-    bool onBurstCommitSector(uint8_t track, uint8_t sector, const uint8_t* data, uint8_t& outStatus) override;
 
     // ISectorStorage Delegate Overrides (for CbmDos1581)
     bool requestSectorRead(uint8_t track, uint8_t sector) override;
     bool requestSectorWrite(uint8_t track, uint8_t sector, const uint8_t* data) override;
     
+    // Standard IEC Bus Delegate Overrides
+    void onIecOpen(uint8_t channel) override;
+    void onIecClose(uint8_t channel) override;
+    bool onIecWriteByte(uint8_t channel, uint8_t byte, bool eoi) override;
+    IecReadResult onIecReadByte(uint8_t channel, uint8_t& outByte, bool& outEoi) override;
+    bool isDeviceBusy() const override { return dos_.isBusy(); }
+
+    // 1581 Burst Mode Delegate Overrides
+    bool onBurstPrepareRead(uint8_t track, uint8_t sector, uint8_t count) override;
+    const uint8_t* onBurstFetchNextSector(uint8_t& outStatus) override;    
+    bool onBurstCommitSector(uint8_t track, uint8_t sector, const uint8_t* data, uint8_t& outStatus) override;
+    void advanceNextSector(uint8_t& track, uint8_t& sector) override;
+
+
 private:
     KernelReactor& reactor_;
     IecBus& iecBus_;
     NfsClient& nfsClient_;
     CbmDos1581 dos_;
     DriveConfig cfg_;
-    bool deferredSectorWrite_ = false;
-    bool cmdPending_ = false;
-    uint16_t pendingOpenMask_ = 0;   // Bitmask for channels 0-14 awaiting dos_.openChannel()
-    uint16_t pendingCloseMask_ = 0;  // Bitmask for channels 0-14 awaiting dos_.closeChannel()
+
+    // Async deferred masks for dos_.openChannel() / dos_.closeChannel()
+    uint16_t pendingOpenMask_ = 0; 
+    uint16_t pendingCloseMask_ = 0;
 
     // Channel 15 command buffer & status string
-    char cmdBuf_[128] = {0};
-    size_t cmdLen_ = 0;
     char statusStr_[96] = "73,CBM DOS V10 1581 NFS,00,00\r";
     size_t statusPos_ = 0;
-    char statusTxBuf_[64] = {0};
-    size_t statusTxLen_ = 0;
-
-    // Channel 0/1 filename buffer
-    bool channelOpen_[16] = {false};
-    char openNameBuf_[16][48];
-    size_t openNameLen_[16] = {0};
 
     // Export directory browsing mode (OPEN 1,8,0,"$:*.D81" or LIST:)
     bool browseExportMode_ = false;
-    uint8_t browseBasicBuf_[1024];
+    uint8_t browseBasicBuf_[1024] = {0};
     size_t browseBasicLen_ = 0;
     size_t browseBasicPos_ = 0;
 
@@ -101,16 +95,21 @@ private:
     uint8_t activeSector_ = 0;
 
     // 1581 Burst Mode transfer state
+    uint8_t burstTxBuf_[256] = {0};
     uint8_t burstTrack_ = 0;
     uint8_t burstSector_ = 0;
     uint8_t burstRemaining_ = 0;
     uint8_t burstInterleave_ = 1;
+    uint8_t burstLastError_ = 0;
+    bool burstSectorInFlight_ = false;
+    bool burstSectorReady_    = false;
 
-    // For Wifi delays
-    bool deferredSectorRead_ = false;
-    bool deferredDirRead_ = false;
-
-    void parseChannel15Command(const uint8_t* rawCmd, size_t len);
+    // Deferred NFS / Wi-Fi state flags
+    bool deferredSectorRead_  = false;
+    bool deferredSectorWrite_ = false;
+    bool deferredDirRead_     = false;
+    
+    void parseChannel15Command(const char* rawCmd, size_t len);
     void startNewD81Provisioning(const char* args);
     void advanceNewD81Provisioning();
     void buildExportDirectoryBasic();

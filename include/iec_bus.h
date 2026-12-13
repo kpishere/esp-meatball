@@ -1,5 +1,6 @@
 #pragma once
 
+#include <type_traits>
 #include <Arduino.h>
 #include "config.h"
 #include "reactor.h"
@@ -8,6 +9,7 @@
 // Commodore IEC Protocol Constants (ATN Bus Commands & Secondary Addresses)
 // ============================================================================
 enum class IecAtnCommand : uint8_t {
+    NONE          = 0x00,
     LISTEN_BASE   = 0x20,
     UNLISTEN      = 0x3F,
     TALK_BASE     = 0x40,
@@ -17,15 +19,122 @@ enum class IecAtnCommand : uint8_t {
     OPEN_BASE     = 0xF0
 };
 
+// 1. Enables: (cmd & IecAtnCommand::CLOSE_BASE) == IecAtnCommand::LISTEN_BASE
+constexpr inline IecAtnCommand operator&(IecAtnCommand lhs, IecAtnCommand rhs) noexcept {
+    using T = std::underlying_type_t<IecAtnCommand>;
+    return static_cast<IecAtnCommand>(static_cast<T>(lhs) & static_cast<T>(rhs));
+}
+
+// 2. Optional: Enables masking a raw uint8_t byte directly with an IecAtnCommand mask
+// Example: (rawByte & IecAtnCommand::CLOSE_BASE) == IecAtnCommand::LISTEN_BASE
+constexpr inline IecAtnCommand operator&(uint8_t lhs, IecAtnCommand rhs) noexcept {
+    using T = std::underlying_type_t<IecAtnCommand>;
+    return static_cast<IecAtnCommand>(lhs & static_cast<T>(rhs));
+}
+
+// Compare raw uint8_t on the left with IecAtnCommand on the right
+// Example: if (rawByte == IecAtnCommand::UNLISTEN)
+constexpr inline bool operator==(uint8_t lhs, IecAtnCommand rhs) noexcept {
+    using T = std::underlying_type_t<IecAtnCommand>;
+    return lhs == static_cast<T>(rhs);
+}
+
+// Compare IecAtnCommand on the left with raw uint8_t on the right
+// Example: if (IecAtnCommand::UNLISTEN == rawByte)
+constexpr inline bool operator==(IecAtnCommand lhs, uint8_t rhs) noexcept {
+    return rhs == lhs;
+}
+
+// ============================================================================
+// ISR Events trigging state transition in poll()
+// ============================================================================
+
+enum class EventsPending : uint8_t {
+    None = 0,
+    AttnFalling = 1 << 0,
+    AttnRising  = 1 << 1, 
+    ClkFalling  = 1 << 2,
+    ClkRising   = 1 << 3,
+    BurstRead   = 1 << 4,
+    BurstWrite  = 1 << 5,
+    // = 1 << 6,
+    ResetFalling = 1 << 7
+};
+
+// Enable bitwise OR to combine flags
+inline EventsPending operator|(volatile EventsPending lhs, EventsPending rhs) noexcept {
+    using T = std::underlying_type_t<EventsPending>;
+    return static_cast<EventsPending>(static_cast<T>(lhs) | static_cast<T>(rhs));
+}
+
+// Enable bitwise AND to check flags
+inline void operator|=(volatile EventsPending& lhs, EventsPending rhs) noexcept {
+    using T = std::underlying_type_t<EventsPending>;
+    lhs = static_cast<EventsPending>(static_cast<T>(lhs) | static_cast<T>(rhs));
+}
+
+// Helper function for clean boolean checks
+inline bool has_flag(volatile EventsPending value, EventsPending flag) noexcept {
+    using T = std::underlying_type_t<EventsPending>;
+    return (static_cast<T>(value) & static_cast<T>(flag)) == static_cast<T>(flag);
+}
+
 enum class IecProtocolState : uint8_t {
-    BUS_IDLE = 0,
-    ATN_ACTIVE_RECV,
-    LISTEN_DATA_LOOP,
-    TURNAROUND_TO_TALK,
-    TALK_DATA_LOOP,
-    BURST_READ_SECTOR,
-    BURST_WRITE_SECTOR,
-    BUS_ERROR_TIMEOUT
+    //                     ATTN CLK DATA SRQ  || H-high, L-low, HC-Host clocked, V-Variable, T-C64 toggles
+    //                                           DRL-device releases then pull low, CL-c64 pulls low, DT-device toggles
+    //                                           DB-Device supplies bits, BH-burst handshake, CB-c64 supplies payload
+    //                                           R-released
+    BUS_IDLE = 0,       //   H   H    H   -  No active protocol. ATN falling begins command reception.
+    ATN_ACTIVE_RECV,    //   L   HC   V   -  C64 owns and clocks the ATN command sequence.
+    LISTEN_DATA_LOOP,   //   H   T    A   -  Device receives bytes and/or C64/listener uses DATA for timing and EOI.
+    TURNAROUND_TO_TALK, //   H  DRL   CL  -  Device change from listener to talker
+    TALK_DATA_LOOP,     //   H  DT    DB  -  Device sends normal serial IEC bytes
+    BURST_READ_SECTOR,  //   H  BH    DB  -  1581 burst mode sends status and 256-byte sectors over SRQ
+    BURST_WRITE_SECTOR, //   H  BH    CB  -  1581 burst mode receives 256-byte sectors over SRQ.
+    BUS_ERROR_TIMEOUT   //   H  R     R   -  Timeout or protocol error; the implementation releases the bus and returns to BUS_IDLE
+};
+
+enum class IecTalkSubState : uint8_t {
+    FETCH_NEXT_BYTE = 0, // Wait for data byte from channel/reactor buffer
+    WAIT_FOR_RFD,        // CLK is HIGH; wait for C64 to release DATA (Ready-For-Data)
+    EOI_HOLD,            // Final byte: keep CLK HIGH > 200us so C64 detects EOI
+    EOI_WAIT_ACK_LOW,    // Wait for C64 to pull DATA low (~60us) to ACK EOI
+    EOI_WAIT_ACK_HIGH,   // Wait for C64 to release DATA back high after EOI ACK
+    BIT_SETUP,           // Pull CLK LOW, place next bit (0..7) on DATA line
+    BIT_CLOCK_HIGH,      // Release CLK HIGH so C64 samples DATA bit
+    BYTE_END_WAIT_ACK    // Pull CLK LOW after bit 7; wait for C64 to pull DATA LOW (ACK)
+};
+
+// ============================================================================
+// IEC generic device channel support
+// ============================================================================
+
+struct IecChannel {
+    bool isOpen = false;
+    bool isReadMode = false;
+    uint16_t bufferLen = 0;
+    uint16_t bufferPos = 0;
+    char nameOrCmd[64] = {0}; // Holds filename (ch 0..14) or DOS command (ch 15)
+
+    void reset() {
+        isOpen = false;
+        isReadMode = false;
+        bufferLen = 0;
+        bufferPos = 0;
+        nameOrCmd[0] = '\0';
+    }
+};
+
+enum class IecBurstReadSubState : uint8_t {
+    WAIT_HOST_CLK_TOGGLE = 0, // Wait for C128 to toggle CLK line to request next byte
+    TRANSFER_COMPLETE         // All status/sector bytes transmitted
+};
+
+enum class IecBurstWriteSubState : uint8_t {
+    RECV_SECTOR_BYTE = 0,     // Toggle CLK and receive next byte (0..255) from C128
+    FLUSH_SECTOR_TO_STORAGE,  // Commit 256-byte sector buffer via reactor/storage
+    WAIT_STATUS_CLK_TOGGLE,   // Release CLK and wait for C128 to toggle CLK for status byte
+    TRANSFER_COMPLETE         // All requested sectors written and acknowledged
 };
 
 // ============================================================================
@@ -51,6 +160,7 @@ public:
     virtual bool onBurstPrepareRead(uint8_t track, uint8_t sector, uint8_t count) = 0;
     virtual const uint8_t* onBurstFetchNextSector(uint8_t& outStatus) = 0;
     virtual bool onBurstCommitSector(uint8_t track, uint8_t sector, const uint8_t* data, uint8_t& outStatus) = 0;
+    virtual void advanceNextSector(uint8_t& track, uint8_t& sector) = 0; // Get next sector for writing
 };
 
 // ============================================================================
@@ -64,53 +174,71 @@ public:
     void setDeviceId(uint8_t deviceId);
     uint8_t getDeviceId() const { return _deviceId; }
 
+    // ISR Hooks (must reside in IRAM)
+    static void IRAM_ATTR onAtnChangeISR();
+    static void IRAM_ATTR onClkChangeISR();    
+    static void IRAM_ATTR onResetFallingISR();
+    
     // Tier 1: Non-blocking Reactor Poll
-    void poll();
-    bool isIdle() const { return _state == IecProtocolState::BUS_IDLE && !_atnPending; }
-    bool isWaitingTalk() const {     
-        return _state == IecProtocolState::TALK_DATA_LOOP ||
-               _state == IecProtocolState::TURNAROUND_TO_TALK;
-    }
+    void poll();    
 
     // Tier 2: Burst Mode Critical Section Primitives
-    // Sends a 256-byte sector via SRQ fast serial shift clock + DATA
-    bool burstSendSector(const uint8_t* sectorData, uint8_t burstStatusByte);
+    void IRAM_ATTR sendFastSerialByte(uint8_t data);
+    bool IRAM_ATTR receiveFastSerialByte(uint8_t& outByte);
 
-    // Receives a 256-byte sector from C128 via CLK handshake + DATA
-    bool burstReceiveSector(uint8_t* outSectorData);
-
-    // Sends a single burst status byte (used for errors or U0 inquiry/verify)
-    bool burstSendByte(uint8_t value);
-
-    // Enter burst mode transfer loops (called by Drive1581 when U0 command arrives)
-    void startBurstReadTransfer(uint8_t startTrack, uint8_t startSector, uint8_t sectorCount, uint8_t interleave);
-    void startBurstWriteTransfer(uint8_t startTrack, uint8_t startSector, uint8_t sectorCount, uint8_t interleave);
-
-    // ISR Hooks (must reside in IRAM)
-    static void IRAM_ATTR onAtnFallingISR();
-    static void IRAM_ATTR onResetFallingISR();
+    const IecChannel& getChannel(uint8_t channel) const noexcept {
+        static const IecChannel kEmptyChannel{};
+        return (channel < 16) ? _channels[channel] : kEmptyChannel;
+    }
+    IecProtocolState getState() const noexcept { return _state; }
 
 private:
+    // Device and context
     KernelReactor& _reactor;
-    IecDeviceDelegate* _delegate;
+    IecDeviceDelegate* _delegate = nullptr;
     uint8_t _deviceId;
 
-    IecProtocolState _state;
-    bool _isListener;
-    bool _isTalker;
+    // Communication state 
     uint8_t _currentChannel;
-    uint8_t _lastSecondaryCmd;
+    IecAtnCommand _atnSubCmd;
+    boolean _isListener = false;
+    boolean _isTalker = false;
+    uint8_t _bitCount = 0;
+    uint8_t _rxByte   = 0;
+    boolean _isEoi    = false;
+    boolean _waitingForBit0 = false;
+    uint32_t _rfdTimestampUs = 0;
+    uint32_t _stateActivityUs = 0;
+    IecChannel _channels[16]{};
+    static volatile EventsPending _pendingIsr;
+    IecProtocolState _state = IecProtocolState::BUS_IDLE;
+   
+    // Tx substate
+    IecTalkSubState _talkSubState = IecTalkSubState::FETCH_NEXT_BYTE;
+    uint32_t _talkTimerUs         = 0;
+    uint8_t  _txByte              = 0;
+    uint8_t  _txBitIndex          = 0;
+    bool     _txIsLastByte        = false;
 
     // Burst Mode Transfer Context
-    uint8_t _burstTrack;
-    uint8_t _burstSector;
-    uint8_t _burstRemaining;
-    uint8_t _burstInterleave;
-    uint8_t _burstScratch[256];
+    IecBurstReadSubState _burstReadSubState = IecBurstReadSubState::WAIT_HOST_CLK_TOGGLE;
+    bool     _lastHostClkState = false;
+    uint16_t _burstBytesSent   = 0;
+    uint16_t _burstTotalBytes  = 0; // e.g., 1 (status) + 256 * sectorCount
+    uint8_t _burstTrack        = 0;
+    uint8_t _burstSector       = 0;
+    uint8_t _burstSectorCount  = 0;
+    IecBurstWriteSubState _burstWriteSubState = IecBurstWriteSubState::RECV_SECTOR_BYTE;
+    bool     _driveClkHigh         = true;
+    uint8_t  _burstSectorBuf[256]  = {0};
+    uint16_t _burstByteIndex       = 0;
+    uint8_t  _burstSectorsDone     = 0;
+    uint8_t  _burstWriteStatus     = 0x00; // 0x00 = OK, >= 0x02 = DOS error code
+    const uint8_t* _burstReadSectorPtr  = nullptr; // Points to current 256-byte sector in Drive1581
+    uint8_t        _burstReadStatus     = 0x00;    // Status byte (0x00 = OK, >= 0x02 = DOS error)
+    uint16_t       _burstSectorBytePos  = 0;       // 0 = status byte, 1..256 = sector payload bytes
 
-    static volatile bool _atnPending;
-    static volatile bool _resetPending;
-
+    
     // Open-Collector Line Helpers (static + IRAM-safe via direct registers)
     static inline void pullClkLow()    { GPOC = (1 << PIN_IEC_CLK);  GPES = (1 << PIN_IEC_CLK); }
     static inline void releaseClk()    { GPEC = (1 << PIN_IEC_CLK); }
@@ -125,11 +253,37 @@ private:
     static inline bool readSrq()       { return (GPI & (1 << PIN_IEC_SRQ)) != 0; }
 
     static inline bool readAtn()       { return (GPI & (1 << PIN_IEC_ATN)) != 0; }
-    
+    static inline bool isBusClear()    { return (GPIP(PIN_IEC_ATN)  != 0) 
+                                            &&  (GPIP(PIN_IEC_CLK)  != 0)
+                                            &&  (GPIP(PIN_IEC_DATA) != 0);}
+
+    // State transition matrix
+    void evaluateCurrentEvents(EventsPending currentEvents, IecProtocolState& pastState);
+    void handleStateTransition(IecProtocolState pastState);
+
+    // State transitions 
+    void handleIllegalTransition(IecProtocolState fromState, IecProtocolState toState);
+    void stateToActiveRecv();
+    void prepareByteReceive();
+    void stateToTalkLoop();
+    void stateToBurstRead();
+    void stateToBurstWrite();
+    void stateToErrorTimeout();
+    void stateToBusIdle();
+    void stateToListenLoop();
+    void stateToTurnaroundTalk();
+
     // Standard IEC Bit-Bang Byte Primitives
-    bool receiveByte(uint8_t& outByte, bool& outEoi, bool isAtnByte);
-    bool sendByte(uint8_t byte, bool isEoi);
-    void enterAtnReceive();
-    void handleAtnCommandByte(uint8_t cmd);
-    bool waitForLineState(uint8_t pin, bool targetHigh, uint32_t timeoutUs);
+    bool clockInBit();
+    void decodeAtnCommand();
+    void closeChannel(uint8_t channel);
+    EventsPending completeReceivedByte(); 
+    EventsPending finalizeOpenOrCommand(uint8_t channel);
+    inline void resetActivityTimer() { _stateActivityUs = micros(); } 
+    bool hasTimedOut() const;
+
+    // Communicating methods
+    bool serviceTalkByteTransfer();
+    bool serviceBurstReadTransfer();
+    bool serviceBurstWriteTransfer();
 };

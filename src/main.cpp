@@ -18,43 +18,124 @@ static Drive1581     drive1581(reactor, iecBus, nfsClient);
 // Central Reactor Event Logger
 // ============================================================================
 class ReactorEventLogger {
-public:
-    static void handleEvent(const ReactorEvent& event, void* context) {
-        static_cast<ReactorEventLogger*>(context)->onEvent(event);
-    }
-
-    void onEvent(const ReactorEvent& event) {
-        debugLogPrintf("[REACTOR] type=%s arg1=%lu arg2=%lu",
-            eventTypeName(event.type),
-            static_cast<unsigned long>(event.arg1),
-            static_cast<unsigned long>(event.arg2));
-    }
-
-private:
-    static const char* eventTypeName(EventType type) {
-        switch (type) {
-            case EventType::NONE: return "NONE";
-            case EventType::IEC_ATN_ASSERTED: return "IEC_ATN_ASSERTED";
-            case EventType::IEC_RESET_ASSERTED: return "IEC_RESET_ASSERTED";
-            case EventType::IEC_COMMAND_RECEIVED: return "IEC_COMMAND_RECEIVED";
-            case EventType::IEC_ATN_RELEASED: return "IEC_ATN_RELEASED";
-            case EventType::IEC_BYTE_RECEIVED: return "IEC_BYTE_RECEIVED";
-            case EventType::IEC_CMD_RECEIVED: return "IEC_CMD_RECEIVED";
-            case EventType::WIFI_CONNECTED: return "WIFI_CONNECTED";
-            case EventType::WIFI_DISCONNECTED: return "WIFI_DISCONNECTED";
-            case EventType::NFS_MOUNTED: return "NFS_MOUNTED";
-            case EventType::NFS_IMAGE_CREATED: return "NFS_IMAGE_CREATED";
-            case EventType::NFS_DIR_LISTED: return "NFS_DIR_LISTED";
-            case EventType::NFS_SECTOR_READY: return "NFS_SECTOR_READY";
-            case EventType::NFS_SECTOR_WRITTEN: return "NFS_SECTOR_WRITTEN";
-            case EventType::NFS_IO_FAILED: return "NFS_IO_FAILED";
-            case EventType::NFS_ERROR: return "NFS_ERROR";
+    public:
+        void onEvent(const ReactorEvent& event) {
+            // Optional: skip high-frequency byte logs so Serial TX doesn't stall IEC timing
+            if (event.type == EventType::IEC_BYTE_RECEIVED) {
+                return;
+            }
+    
+            debugLogPrintf("[REACTOR] type=%s arg1=%lu arg2=%lu",
+                eventTypeName(event.type),
+                static_cast<unsigned long>(event.arg1),
+                static_cast<unsigned long>(event.arg2));
         }
-        return "UNKNOWN";
-    }
-};
+    
+    private:
+        static const char* eventTypeName(EventType type) {
+            switch (type) {
+                case EventType::NONE:                    return "NONE";
+                case EventType::IEC_ATN_ASSERTED:        return "IEC_ATN_ASSERTED";
+                case EventType::IEC_ATN_RELEASED:        return "IEC_ATN_RELEASED";
+                case EventType::IEC_BURST_READ_STARTED:  return "IEC_BURST_READ_STARTED";
+                case EventType::IEC_BURST_WRITE_STARTED: return "IEC_BURST_WRITE_STARTED";
+                case EventType::IEC_BUS_ERROR:           return "IEC_BUS_ERROR";
+                case EventType::IEC_BUS_IDLE:            return "IEC_BUS_IDLE";
+                case EventType::IEC_BYTE_RECEIVED:       return "IEC_BYTE_RECEIVED";
+                case EventType::IEC_CHANNEL_CLOSED:      return "IEC_CHANNEL_CLOSED";
+                case EventType::IEC_CMD_RECEIVED:        return "IEC_CMD_RECEIVED";
+                case EventType::IEC_FILE_OPEN:           return "IEC_FILE_OPEN";
+                case EventType::IEC_ILLEGAL_TRANSITION:  return "IEC_ILLEGAL_TRANSITION";
+                case EventType::IEC_LISTEN_STARTED:      return "IEC_LISTEN_STARTED";
+                case EventType::IEC_RESET_ASSERTED:      return "IEC_RESET_ASSERTED";
+                case EventType::IEC_TALK_STARTED:        return "IEC_TALK_STARTED";
+                case EventType::NFS_DIR_LISTED:          return "NFS_DIR_LISTED";
+                case EventType::NFS_ERROR:               return "NFS_ERROR";
+                case EventType::NFS_IMAGE_CREATED:       return "NFS_IMAGE_CREATED";
+                case EventType::NFS_IO_FAILED:           return "NFS_IO_FAILED";
+                case EventType::NFS_MOUNTED:             return "NFS_MOUNTED";
+                case EventType::NFS_SECTOR_READY:        return "NFS_SECTOR_READY";
+                case EventType::NFS_SECTOR_WRITTEN:      return "NFS_SECTOR_WRITTEN";
+                case EventType::WIFI_CONNECTED:          return "WIFI_CONNECTED";
+                case EventType::WIFI_DISCONNECTED:       return "WIFI_DISCONNECTED";
+            }
+            return "UNKNOWN";
+        }
+};    
 
 static ReactorEventLogger eventLogger;
+
+// ============================================================================
+// Central Reactor Event Dispatcher (Logs + Routes by Subsystem)
+// ============================================================================
+static void dispatchReactorEvent(const ReactorEvent& ev, void* ctx) {
+    Drive1581* drive = static_cast<Drive1581*>(ctx);
+
+    // 1. Log all reactor events when DEBUG:ON is active, or always log errors
+    bool isErrorEvent = (ev.type == EventType::IEC_BUS_ERROR ||
+        ev.type == EventType::IEC_ILLEGAL_TRANSITION ||
+        ev.type == EventType::NFS_IO_FAILED ||
+        ev.type == EventType::NFS_ERROR);
+
+    if ((drive != nullptr /* && drive->config().debugLogging */) || isErrorEvent) {
+        eventLogger.onEvent(ev);
+    }
+    
+    // 2. Route events to the owning subsystem
+    switch (ev.type) {
+        // --- System & Wi-Fi Lifecycle Events ---
+        case EventType::WIFI_CONNECTED:
+            debugLogPrintf("[WIFI] Connected! IP: %s", WiFi.localIP().toString().c_str());
+            if (drive != nullptr) {
+                drive->handleReactorEvent(ev); // Starts NfsClient
+            }
+            break;
+
+        case EventType::WIFI_DISCONNECTED:
+            debugLogPrintln(F("[WIFI] Disconnected."));
+            if (drive != nullptr) {
+                drive->handleReactorEvent(ev);
+            }
+            break;
+
+        // --- NFSv3 Storage & Directory Events -> Owned by Drive1581 ---
+        case EventType::NFS_MOUNTED:
+        case EventType::NFS_IMAGE_CREATED:
+        case EventType::NFS_DIR_LISTED:
+        case EventType::NFS_SECTOR_READY:
+        case EventType::NFS_SECTOR_WRITTEN:
+        case EventType::NFS_IO_FAILED:
+        case EventType::NFS_ERROR:
+            if (drive != nullptr) {
+                drive->handleReactorEvent(ev);
+            }
+            break;
+
+        // --- IEC Bus Telemetry / Diagnostic Events ---
+        // (Already logged above; route to Drive1581 only if needed)
+        case EventType::IEC_RESET_ASSERTED:
+            if (drive != nullptr) {
+                drive->handleReactorEvent(ev);
+            }
+            break;
+
+        case EventType::IEC_ATN_ASSERTED:
+        case EventType::IEC_ATN_RELEASED:
+        case EventType::IEC_BURST_READ_STARTED:
+        case EventType::IEC_BURST_WRITE_STARTED:
+        case EventType::IEC_BUS_ERROR:
+        case EventType::IEC_BUS_IDLE:
+        case EventType::IEC_BYTE_RECEIVED:
+        case EventType::IEC_CHANNEL_CLOSED:
+        case EventType::IEC_CMD_RECEIVED:
+        case EventType::IEC_FILE_OPEN:
+        case EventType::IEC_ILLEGAL_TRANSITION:
+        case EventType::IEC_LISTEN_STARTED:
+        case EventType::IEC_TALK_STARTED:
+        case EventType::NONE:
+            break;
+    }
+}
 
 // ============================================================================
 // Arduino Setup & Two-Tier Reactor Loop
@@ -105,16 +186,16 @@ void setup() {
 
 void loop() {
     // Tier 1: Non-blocking IEC serial state machine
-    // (Automatically enters Tier 2 IRAM critical section during 1581 Burst transfers)
     iecBus.poll();
 
-    // drive1581.poll();
+    // Tier 1: Virtual 1581 DOS & deferred NFS channel manager
+    drive1581.poll();
 
     // Tier 1: Periodic NFSv3 RPC timeout & retry tick
-    // nfsClient.tick();
+    nfsClient.tick();
 
-    // Drain lock-free Reactor event queue into the event logger
-    reactor.poll(ReactorEventLogger::handleEvent, &eventLogger);
+    // Tier 1: Drain lock-free Reactor event queue (Logs + Routes to Drive1581)
+    reactor.poll(dispatchReactorEvent, &drive1581);
 
     flushDebugLog();
 
