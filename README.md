@@ -25,24 +25,149 @@ A scaffolded PlatformIO + Arduino project implementing a **two-tier Reactor kern
 | 6 | `RESET` | `GPIO13` | `D7` | Optional bus reset sense |
 | 2 | `GND` | `GND` | `G` | Common Ground |
 
-## C64 BASIC Configuration Commands (Channel 15)
+## C64 / C128 BASIC Command Reference
 
-Once flashed, configure Wi-Fi and NFS directly from your C64 or C128:
+Channel 15 is the command and error channel. The examples below use device 8.
+If a command includes lowercase Wi-Fi credentials or an NFS path, use **SHIFT +
+C=** to type lowercase characters on the C64.
+
+### Configure Wi-Fi and NFS
+
+Set Wi-Fi credentials:
 
 ```basic
-;press SHIFT + C= first if your path has lowercase letters
-OPEN 15,8,15:PRINT#15,"WIFI:MySSID,MyPassword":CLOSE15
-OPEN 15,8,15,"NFS:192.168.2.X,/exports/c64":CLOSE 15
-OPEN 15,8,15,"MOUNT:games.d81":CLOSE 15
-OPEN 15,8,15,"NEWD81:work.d81,MYDISK,01":CLOSE 15
-
-LOAD"$:*.D81",8
-LIST
-LOAD"PROGRAM",8,1
-
-10 OPEN 15,8,15:INPUT#15,E,E$,T,S:PRINT E;E$;T;S:CLOSE 15
-RUN
-
-OPEN 15,8,15,"DEBUG:ON" or "DEBUG:OFF":CLOSE15
+OPEN 15,8,15,"WIFI:MySSID,MyPassword":CLOSE 15
 ```
+
+Set the NFS server address and exported directory:
+
+```basic
+OPEN 15,8,15,"NFS:192.168.10.30,/path/to/export":CLOSE 15
+```
+
+The NFS command attempts to mount the configured image. The C64 waits for the
+mount and D81 initialization to finish or fail. An NFS status of 13 means the
+server denied access; check the server's export and file permissions.
+
+### Browse and mount D81 images
+
+List the directory of the currently mounted D81:
+
+```basic
+LOAD "$",8
+LIST
+```
+
+List D81 images in the NFS export:
+
+```basic
+LOAD "$:*.D81",8
+LIST
+```
+
+Alternatively, start an NFS export listing with channel 15, then load it:
+
+```basic
+OPEN 15,8,15,"LIST:":CLOSE 15
+LOAD "$",8
+LIST
+```
+
+Switch the active image with either `CD:` or its `MOUNT:` alias:
+
+```basic
+OPEN 15,8,15,"CD:GAMES2.D81":CLOSE 15
+```
+
+```basic
+OPEN 15,8,15,"MOUNT:GAMES2.D81":CLOSE 15
+```
+
+After selecting an image, use `LOAD "$",8` to list its directory. Image
+selection begins asynchronously; check the drive status if the image is not
+ready.
+
+### Create and format an image
+
+Create an 800 KB image, format it, and select it as the active image:
+
+```basic
+OPEN 15,8,15,"NEWD81:WORK.D81,MY DISK,81":CLOSE 15
+```
+
+The command takes the filename, disk name (up to 16 characters), and
+two-character disk ID.
+
+### Standard CBM DOS commands
+
+Reinitialize the current image:
+
+```basic
+OPEN 15,8,15,"I0":CLOSE 15
+```
+
+Format the current image (**destructive**):
+
+```basic
+OPEN 15,8,15,"N0:MY DISK,81":CLOSE 15
+```
+
+Scratch files matching a pattern (`*` and `?` are supported):
+
+```basic
+OPEN 15,8,15,"S0:OLD*":CLOSE 15
+```
+
+Rename a file (new name first, existing name second):
+
+```basic
+OPEN 15,8,15,"R0:NEWNAME=OLDNAME":CLOSE 15
+```
+
+Validate the disk:
+
+```basic
+OPEN 15,8,15,"V0":CLOSE 15
+```
+
+The firmware also accepts the corresponding forms without the `0` (for
+example, `I`, `N:`, `S:`, `R:`, and `V`).
+
+### Load and save files
+
+With a D81 mounted, use normal Commodore file commands:
+
+```basic
+LOAD "PROGRAM",8
+SAVE "PROGRAM",8
+```
+
+### Read drive status
+
+Read the error channel from a numbered BASIC program. Entering `INPUT#`
+directly in immediate mode can produce `?ILLEGAL DIRECT ERROR`.
+
+```basic
+10 OPEN 15,8,15
+20 INPUT#15,E,M$,T,S
+30 CLOSE 15
+40 PRINT E;M$;T;S
+RUN
+```
+
+### Debug logging
+
+```basic
+OPEN 15,8,15,"DEBUG:ON":CLOSE 15
+OPEN 15,8,15,"DEBUG:OFF":CLOSE 15
+```
+
+`DEBUG:1` and `DEBUG:0` are aliases. The setting is saved, but current
+reactor-event logging may not be controlled by it.
+
+### 1581 Burst Mode
+
+The firmware handles low-level `U0` burst read/write requests. These require a
+binary control/parameter sequence and compatible C128/1581 burst software;
+they are not ordinary printable BASIC commands.
 
