@@ -1184,20 +1184,23 @@ bool IecBus::serviceTalkByteTransfer() {
             if ((now - _talkTimerUs) >= 60) {
                 pullClkLow();
                 releaseData();
-
-                // Wait for C64 to pull DATA low ("Data Accepted")
-                if (!dataIsHigh) {
-                    this->resetActivityTimer();
-                    if (_txIsLastByte) {
-                        // EOI byte acknowledged: talk transfer complete
-                        releaseClk();
-                        _talkSubState = IecTalkSubState::FETCH_NEXT_BYTE;
-                        return true;
-                    }
-                    // Prepare next byte in stream
-                    _talkTimerUs  = now;
+                _talkSubState = IecTalkSubState::BYTE_END_ACK_LOW;
+            }
+            break;
+        }
+        case IecTalkSubState::BYTE_END_ACK_LOW: {
+            // Sample DATA only after the device has released its final data bit.
+            if (!dataIsHigh) {
+                this->resetActivityTimer();
+                if (_txIsLastByte) {
+                    // EOI byte acknowledged: talk transfer complete
+                    releaseClk();
                     _talkSubState = IecTalkSubState::FETCH_NEXT_BYTE;
+                    return true;
                 }
+                // Prepare next byte in stream
+                _talkTimerUs  = now;
+                _talkSubState = IecTalkSubState::FETCH_NEXT_BYTE;
             }
             break;
         }

@@ -117,7 +117,8 @@ enum class IecTalkSubState : uint8_t {
     EOI_WAIT_ACK_HIGH,   // Wait for C64 to release DATA back high after EOI ACK
     BIT_SETUP,           // Pull CLK LOW, place next bit (0..7) on DATA line
     BIT_CLOCK_HIGH,      // Release CLK HIGH so C64 samples DATA bit
-    BYTE_END_WAIT_ACK    // Pull CLK LOW after bit 7; wait for C64 to pull DATA LOW (ACK)
+    BYTE_END_WAIT_ACK,   // Pull CLK LOW after bit 7 and release DATA
+    BYTE_END_ACK_LOW     // Wait for C64 to pull DATA LOW (ACK)
 };
 
 // ============================================================================
