@@ -1269,6 +1269,14 @@ void CbmDos1581::onSectorWriteComplete(uint8_t track, uint8_t sector)
 
 void CbmDos1581::onStorageError(bool writeOperation)
 {
+    if (_state == DosOpState::MOUNT_READ_HEADER ||
+        _state == DosOpState::MOUNT_READ_BAM1 ||
+        _state == DosOpState::MOUNT_READ_BAM2)
+    {
+        _sysMounted = false;
+        _state = DosOpState::ERROR_STATE;
+    }
+
     _workIdx = 0;
     _workLen = 0;
     _eofReached = true;

@@ -245,7 +245,9 @@ void Drive1581::setStatus(uint8_t code, const char* msg, uint8_t track, uint8_t 
 
 void Drive1581::handleReactorEvent(const ReactorEvent& ev) {
     if (nfsCommandAwaitingResult_ &&
-        (ev.type == EventType::NFS_MOUNTED || ev.type == EventType::NFS_ERROR)) {
+        (ev.type == EventType::NFS_ERROR ||
+         ev.type == EventType::NFS_IO_FAILED ||
+         (ev.type == EventType::NFS_MOUNTED && ev.arg1 != 1))) {
         nfsCommandAwaitingResult_ = false;
         iecBus_.releaseHostForCommand();
     }
@@ -264,8 +266,15 @@ void Drive1581::handleReactorEvent(const ReactorEvent& ev) {
                 // Always reload Track 40 header & BAM for the newly selected .D81 image
                 pendingOpenMask_  = 0;
                 pendingCloseMask_ = 0;
-                dos_.beginMountSystemTrack();
-                setStatus(0, "IMAGE MOUNTED");
+                if (dos_.beginMountSystemTrack()) {
+                    setStatus(0, "IMAGE MOUNTING");
+                } else {
+                    setStatus(74, "DRIVE NOT READY");
+                    if (nfsCommandAwaitingResult_) {
+                        nfsCommandAwaitingResult_ = false;
+                        iecBus_.releaseHostForCommand();
+                    }
+                }
             } else {
                 // NFS export mounted without an active .D81 image file yet
                 setStatus(0, "EXPORT MOUNTED");
@@ -293,6 +302,13 @@ void Drive1581::handleReactorEvent(const ReactorEvent& ev) {
                 burstSectorReady_    = true;
             } else {
                 dos_.onSectorReadComplete(activeTrack_, activeSector_, sectorBuf_);
+                if (dos_.isSystemMounted()) {
+                    setStatus(0, "IMAGE MOUNTED");
+                    if (nfsCommandAwaitingResult_) {
+                        nfsCommandAwaitingResult_ = false;
+                        iecBus_.releaseHostForCommand();
+                    }
+                }
             }
             break;
 
