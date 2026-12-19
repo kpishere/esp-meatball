@@ -93,7 +93,10 @@ public:
     const char* getStatusString();
 
     bool isBusy() const {
-        return _state == DosOpState::NEW_WRITE_HEADER ||
+        return _state == DosOpState::MOUNT_READ_HEADER ||
+               _state == DosOpState::MOUNT_READ_BAM1 ||
+               _state == DosOpState::MOUNT_READ_BAM2 ||
+               _state == DosOpState::NEW_WRITE_HEADER ||
                _state == DosOpState::NEW_WRITE_BAM1 ||
                _state == DosOpState::NEW_WRITE_BAM2 ||
                _state == DosOpState::NEW_WRITE_DIR ||
