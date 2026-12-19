@@ -61,6 +61,16 @@ void Drive1581::begin() {
 /// Drive1581::poll() acts as the non-blocking coordinator between IecBus, 
 /// CbmDos1581, and NfsClient.
 void Drive1581::poll() {
+    char command[sizeof(pendingChannel15Commands_[0])];
+    if (takePendingChannel15Command(command, sizeof(command))) {
+        nfsCommandAwaitingResult_ = false;
+        parseChannel15Command(command, strlen(command));
+        if (!nfsCommandAwaitingResult_) {
+            iecBus_.releaseHostForCommand();
+        }
+        return;
+    }
+
     if (nfsStartPending_) {
         nfsStartPending_ = false;
         nfsClient_.begin(cfg_.nfsServer, cfg_.nfsExport, cfg_.imageName);
@@ -234,6 +244,12 @@ void Drive1581::setStatus(uint8_t code, const char* msg, uint8_t track, uint8_t 
 }
 
 void Drive1581::handleReactorEvent(const ReactorEvent& ev) {
+    if (nfsCommandAwaitingResult_ &&
+        (ev.type == EventType::NFS_MOUNTED || ev.type == EventType::NFS_ERROR)) {
+        nfsCommandAwaitingResult_ = false;
+        iecBus_.releaseHostForCommand();
+    }
+
     switch (ev.type) {
         case EventType::WIFI_CONNECTED:
             if (cfg_.nfsServer[0] != '\0' && cfg_.nfsExport[0] != '\0') {
@@ -352,7 +368,7 @@ void Drive1581::onIecOpen(uint8_t channel) {
     // Case 1: Command/Error Channel 15 (e.g., OPEN 1,8,15,"CD:GAME.D81" or PRINT#15,"I0")
     if (channel == 15) {
         if (ch.bufferLen > 0) {
-            this->parseChannel15Command(ch.nameOrCmd, ch.bufferLen);
+            this->queueChannel15Command(ch.nameOrCmd, ch.bufferLen);
         }
         return;
     }
@@ -406,7 +422,7 @@ bool Drive1581::onIecWriteByte(uint8_t channel, uint8_t byte, bool eoi) {
         if (eoi) {
             const IecChannel& ch = iecBus_.getChannel(15);
             if (ch.bufferLen > 0) {
-                this->parseChannel15Command(ch.nameOrCmd, ch.bufferLen);
+                return this->queueChannel15Command(ch.nameOrCmd, ch.bufferLen);
             }
         }
         return true;
@@ -421,6 +437,44 @@ bool Drive1581::onIecWriteByte(uint8_t channel, uint8_t byte, bool eoi) {
     }
 
     return ok;
+}
+
+bool Drive1581::queueChannel15Command(const char* rawCmd, size_t len) {
+    if (pendingChannel15CommandSize_ >= PENDING_CHANNEL15_COMMAND_COUNT) {
+        setStatus(74, "COMMAND QUEUE FULL");
+        return false;
+    }
+
+    char* queuedCommand = pendingChannel15Commands_[pendingChannel15CommandHead_];
+    size_t copyLen = (len < sizeof(pendingChannel15Commands_[0]) - 1)
+                         ? len
+                         : sizeof(pendingChannel15Commands_[0]) - 1;
+    memcpy(queuedCommand, rawCmd, copyLen);
+    queuedCommand[copyLen] = '\0';
+    pendingChannel15CommandHead_ =
+        (pendingChannel15CommandHead_ + 1) % PENDING_CHANNEL15_COMMAND_COUNT;
+    ++pendingChannel15CommandSize_;
+    iecBus_.holdHostForCommand();
+    return true;
+}
+
+bool Drive1581::takePendingChannel15Command(char* command, size_t capacity) {
+    if (pendingChannel15CommandSize_ == 0 || capacity == 0) {
+        return false;
+    }
+
+    const char* queuedCommand = pendingChannel15Commands_[pendingChannel15CommandTail_];
+    size_t copyLen = strnlen(queuedCommand, sizeof(pendingChannel15Commands_[0]));
+    if (copyLen >= capacity) {
+        copyLen = capacity - 1;
+    }
+    memcpy(command, queuedCommand, copyLen);
+    command[copyLen] = '\0';
+    pendingChannel15Commands_[pendingChannel15CommandTail_][0] = '\0';
+    pendingChannel15CommandTail_ =
+        (pendingChannel15CommandTail_ + 1) % PENDING_CHANNEL15_COMMAND_COUNT;
+    --pendingChannel15CommandSize_;
+    return true;
 }
 
 IecReadResult Drive1581::onIecReadByte(uint8_t channel, uint8_t& outByte, bool& outEoi) {
@@ -524,6 +578,7 @@ void Drive1581::parseChannel15Command(const char* rawCmd, size_t len) {
         strncpy(cfg_.nfsExport, comma + 1, sizeof(cfg_.nfsExport) - 1);
         cfg_.nfsExport[sizeof(cfg_.nfsExport) - 1] = '\0';
         saveConfig();
+        nfsCommandAwaitingResult_ = true;
         nfsClient_.begin(cfg_.nfsServer, cfg_.nfsExport, cfg_.imageName);
         setStatus(0, "NFS MOUNTING");
         return;

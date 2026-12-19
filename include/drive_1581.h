@@ -109,7 +109,15 @@ private:
     bool deferredSectorWrite_ = false;
     bool deferredDirRead_     = false;
     bool nfsStartPending_      = false;
+    bool nfsCommandAwaitingResult_ = false;
+    static constexpr uint8_t PENDING_CHANNEL15_COMMAND_COUNT = 4;
+    char pendingChannel15Commands_[PENDING_CHANNEL15_COMMAND_COUNT][64] = {};
+    uint8_t pendingChannel15CommandHead_ = 0;
+    uint8_t pendingChannel15CommandTail_ = 0;
+    uint8_t pendingChannel15CommandSize_ = 0;
     
+    bool queueChannel15Command(const char* rawCmd, size_t len);
+    bool takePendingChannel15Command(char* command, size_t capacity);
     void parseChannel15Command(const char* rawCmd, size_t len);
     void startNewD81Provisioning(const char* args);
     void advanceNewD81Provisioning();

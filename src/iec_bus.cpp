@@ -25,6 +25,7 @@ volatile bool IecBus::_interruptQueueOverflow = false;
 volatile IecBus::ReceivePhase IecBus::_isrReceivePhase = IecBus::ReceivePhase::Inactive;
 volatile uint8_t IecBus::_isrRxBitCount = 0;
 volatile bool IecBus::_backgroundWorkActive = false;
+volatile bool IecBus::_commandHoldActive = false;
 
 IecBus::IecBus(KernelReactor& reactor, uint8_t deviceId)
     : _reactor(reactor), 
@@ -40,6 +41,7 @@ void IecBus::begin(IecDeviceDelegate* delegate) {
         IecBus::_isrReceivePhase = ReceivePhase::Inactive;
         IecBus::_isrRxBitCount = 0;
         IecBus::_backgroundWorkActive = false;
+        IecBus::_commandHoldActive = false;
     }
 
     // 1. Ensure all open-collector pins are strictly released (Hi-Z input, output latch 0)
@@ -146,7 +148,8 @@ bool IecBus::isBackgroundWorkSafe() const {
             return (IecBus::_isrReceivePhase == ReceivePhase::Inactive) ||
                    ((IecBus::_isrReceivePhase == ReceivePhase::WaitReady) && !readData());
         case IecProtocolState::ATN_ACTIVE_RECV:
-            return false;
+            return IecBus::_commandHoldActive &&
+                   (IecBus::_isrReceivePhase == ReceivePhase::WaitReady) && !readData();
         case IecProtocolState::LISTEN_DATA_LOOP:
             return (IecBus::_isrReceivePhase == ReceivePhase::WaitReady) && !readData();
         case IecProtocolState::TALK_DATA_LOOP:
@@ -176,6 +179,24 @@ void IecBus::endBackgroundWork() {
     IecBus::_backgroundWorkActive = false;
 }
 
+void IecBus::holdHostForCommand() {
+    IrqLock lck;
+    IecBus::_commandHoldActive = true;
+    if (IecBus::_isrReceivePhase == ReceivePhase::WaitReady) {
+        pullDataLow();
+    }
+}
+
+void IecBus::releaseHostForCommand() {
+    IrqLock lck;
+    IecBus::_commandHoldActive = false;
+    if (IecBus::_isrReceivePhase == ReceivePhase::WaitReady) {
+        IecBus::_isrRxBitCount = 0;
+        IecBus::_isrReceivePhase = ReceivePhase::WaitReadyAck;
+        releaseData();
+    }
+}
+
 void IRAM_ATTR IecBus::onAtnChangeISR() {
     if ( readAtn() ) {
         IecBus::queueInterruptEvent(EventsPending::AttnRising);
@@ -190,7 +211,7 @@ void IRAM_ATTR IecBus::onAtnChangeISR() {
 void IRAM_ATTR IecBus::onClkChangeISR() {
     if ( readClk() ) {
         if (IecBus::_isrReceivePhase == ReceivePhase::WaitReady) {
-            bool responseDeferred = IecBus::_backgroundWorkActive;
+            bool responseDeferred = IecBus::_backgroundWorkActive || IecBus::_commandHoldActive;
             if (!responseDeferred) {
                 releaseData();
                 IecBus::_isrReceivePhase = ReceivePhase::WaitReadyAck;
@@ -305,12 +326,16 @@ void IecBus::evaluateCurrentEvents(EventsPending currentEvent, uint32_t timestam
             if (currentEvent == EventsPending::ClkRising) {
                 resetActivityTimer(timestampUs);
                 if (readyForData) {
-                    if (responseDeferred) {
-                        this->respondToDeferredReadyForData();
+                    if (IecBus::_commandHoldActive) {
+                        _waitingForBit0 = false;
+                    } else {
+                        if (responseDeferred) {
+                            this->respondToDeferredReadyForData();
+                        }
+                        _waitingForBit0 = true;
+                        _rfdTimestampUs = responseDeferred ? micros() : timestampUs;
+                        _isEoi = false;
                     }
-                    _waitingForBit0 = true;
-                    _rfdTimestampUs = responseDeferred ? micros() : timestampUs;
-                    _isEoi = false;
                 } else if (this->clockInBit(dataHigh)) {
                     this->decodeAtnCommand();
                 }
@@ -353,12 +378,16 @@ void IecBus::evaluateCurrentEvents(EventsPending currentEvent, uint32_t timestam
             if (currentEvent == EventsPending::ClkRising) {
                 resetActivityTimer(timestampUs);
                 if (readyForData) {
-                    if (responseDeferred) {
-                        this->respondToDeferredReadyForData();
+                    if (IecBus::_commandHoldActive) {
+                        _waitingForBit0 = false;
+                    } else {
+                        if (responseDeferred) {
+                            this->respondToDeferredReadyForData();
+                        }
+                        _waitingForBit0 = true;
+                        _rfdTimestampUs = responseDeferred ? micros() : timestampUs;
+                        _isEoi = false;
                     }
-                    _waitingForBit0 = true;
-                    _rfdTimestampUs = responseDeferred ? micros() : timestampUs;
-                    _isEoi = false;
                 } else if (this->clockInBit(dataHigh)) {
                     // 8 bits received: pull DATA low to ACK byte and push to buffer/reactor
                     EventsPending localEvent = this->completeReceivedByte();
@@ -373,7 +402,9 @@ void IecBus::evaluateCurrentEvents(EventsPending currentEvent, uint32_t timestam
                     }
                 }
             }
-            if (this->hasTimedOut(timestampUs)) {
+            if (IecBus::_commandHoldActive) {
+                resetActivityTimer(timestampUs);
+            } else if (this->hasTimedOut(timestampUs)) {
                 pastState = IecProtocolState::LISTEN_DATA_LOOP;
                 _state = IecProtocolState::BUS_ERROR_TIMEOUT;
             }

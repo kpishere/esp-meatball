@@ -191,6 +191,8 @@ public:
     // Bracket background work only when the IEC state machine can safely hold the host off.
     bool tryBeginBackgroundWork();
     void endBackgroundWork();
+    void holdHostForCommand();
+    void releaseHostForCommand();
 
     // ISR Hooks (must reside in IRAM)
     static void IRAM_ATTR onAtnChangeISR();
@@ -253,6 +255,7 @@ private:
     static volatile ReceivePhase _isrReceivePhase;
     static volatile uint8_t _isrRxBitCount;
     static volatile bool _backgroundWorkActive;
+    static volatile bool _commandHoldActive;
     IecProtocolState _state = IecProtocolState::BUS_ERROR_TIMEOUT;
    
     // Tx substate
