@@ -108,6 +108,7 @@ private:
     bool deferredSectorRead_  = false;
     bool deferredSectorWrite_ = false;
     bool deferredDirRead_     = false;
+    bool nfsStartPending_      = false;
     
     void parseChannel15Command(const char* rawCmd, size_t len);
     void startNewD81Provisioning(const char* args);

@@ -188,16 +188,14 @@ void loop() {
     // Tier 1: Non-blocking IEC serial state machine
     iecBus.poll();
 
+    // Keep network and event queues moving even while IEC timing work is active.
+    nfsClient.tick();
+    reactor.poll(dispatchReactorEvent, &drive1581);
+
     if (iecBus.tryBeginBackgroundWork()) {
         // The IEC bus is holding the host off while deferred work runs.
-        // Keep the hold active through Wi-Fi scheduling and serial logging.
+        // Keep the hold active through drive work, Wi-Fi scheduling, and serial logging.
         drive1581.poll();
-
-        // Tier 1: Periodic NFSv3 RPC timeout & retry tick
-        nfsClient.tick();
-
-        // Tier 1: Drain lock-free Reactor event queue (Logs + Routes to Drive1581)
-        reactor.poll(dispatchReactorEvent, &drive1581);
 
         flushDebugLog();
 

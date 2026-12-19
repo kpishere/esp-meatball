@@ -61,6 +61,11 @@ void Drive1581::begin() {
 /// Drive1581::poll() acts as the non-blocking coordinator between IecBus, 
 /// CbmDos1581, and NfsClient.
 void Drive1581::poll() {
+    if (nfsStartPending_) {
+        nfsStartPending_ = false;
+        nfsClient_.begin(cfg_.nfsServer, cfg_.nfsExport, cfg_.imageName);
+    }
+
     // 1. Let handleReactorEvent() drive multi-step 800KB .D81 provisioning asynchronously
     if (provState_ != ImageProvisionState::IDLE) {
         return;
@@ -232,7 +237,7 @@ void Drive1581::handleReactorEvent(const ReactorEvent& ev) {
     switch (ev.type) {
         case EventType::WIFI_CONNECTED:
             if (cfg_.nfsServer[0] != '\0' && cfg_.nfsExport[0] != '\0') {
-                nfsClient_.begin(cfg_.nfsServer, cfg_.nfsExport, cfg_.imageName);
+                nfsStartPending_ = true;
             }
             break;
 
