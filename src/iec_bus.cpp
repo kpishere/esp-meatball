@@ -700,16 +700,25 @@ void IecBus::stateToBurstWrite() {
 }
 
 void IecBus::stateToErrorTimeout() {
+    uint8_t errorDetail = _isTalker
+        ? static_cast<uint8_t>(static_cast<uint8_t>(_talkSubState) + 1)
+        : 0;
+
     // 1. Release all open-collector lines immediately so the C64/C128 bus is never held down
     releaseClk();
     releaseData();
     releaseSrq();
 
-    // 2. Clear active bus role and pending transfer flags
+    // 2. Close the active channel so an aborted DOS read/write cannot block later opens
+    if (_currentChannel < 16 && _channels[_currentChannel].isOpen) {
+        closeChannel(_currentChannel);
+    }
+
+    // 3. Clear active bus role and pending transfer flags
     _isListener        = false;
     _isTalker          = false;
 
-    // 3. Reset bit/byte shift registers and sub-state machines to clean defaults
+    // 4. Reset bit/byte shift registers and sub-state machines to clean defaults
     _bitCount           = 0;
     _rxByte             = 0;
     _waitingForBit0     = false;
@@ -718,11 +727,11 @@ void IecBus::stateToErrorTimeout() {
     _burstReadSubState  = IecBurstReadSubState::WAIT_HOST_CLK_TOGGLE;
     _burstWriteSubState = IecBurstWriteSubState::RECV_SECTOR_BYTE;
 
-    // 4. Start the 10ms BUS_ERROR_TIMEOUT cooldown timer before returning to BUS_IDLE
+    // 5. Start the 10ms BUS_ERROR_TIMEOUT cooldown timer before returning to BUS_IDLE
     this->resetActivityTimer();
 
-    // 5. Notify the reactor/UI/logging layer that an IEC timeout or reset occurred
-    _reactor.postEvent(EventType::IEC_BUS_ERROR, _currentChannel, 0);
+    // 6. Notify the reactor/UI/logging layer that an IEC timeout or reset occurred
+    _reactor.postEvent(EventType::IEC_BUS_ERROR, _currentChannel, errorDetail);
 }
 
 void IecBus::stateToBusIdle() {
