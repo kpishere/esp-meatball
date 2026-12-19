@@ -736,8 +736,8 @@ void Drive1581::buildExportDirectoryBasic() {
     b[pos++] = 0x04;
 
     // Line 0: Reverse video export header
-    uint16_t nextAddr = 0x0401 + 32;
-    appendU16LE(b, pos, nextAddr);
+    size_t headerStart = pos;
+    appendU16LE(b, pos, 0x0000);
     appendU16LE(b, pos, 0); // Line number 0
     b[pos++] = 0x12;        // RVS ON
     b[pos++] = '"';
@@ -754,6 +754,9 @@ void Drive1581::buildExportDirectoryBasic() {
     memcpy(b + pos, "NFS 3D", 6);
     pos += 6;
     b[pos++] = 0x00;
+    uint16_t headerNext = 0x0401 + static_cast<uint16_t>(pos - 2);
+    b[headerStart] = headerNext & 0xFF;
+    b[headerStart + 1] = (headerNext >> 8) & 0xFF;
 
     // One BASIC line per .D81 file found in the NFS export
     uint8_t count = nfsClient_.getDirEntryCount();

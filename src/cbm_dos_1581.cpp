@@ -4,6 +4,15 @@
 #include <stdio.h>
 #include <ctype.h>
 
+static constexpr uint16_t BASIC_DIRECTORY_LOAD_ADDRESS = 0x0401;
+
+static void writeBasicLineLink(uint8_t* buffer, uint16_t lineOffset, uint32_t nextOffset)
+{
+    uint16_t nextAddress = static_cast<uint16_t>(BASIC_DIRECTORY_LOAD_ADDRESS + nextOffset - 2);
+    buffer[lineOffset] = static_cast<uint8_t>(nextAddress & 0xFF);
+    buffer[lineOffset + 1] = static_cast<uint8_t>(nextAddress >> 8);
+}
+
 CbmDos1581::CbmDos1581()
     : _storage(nullptr),
       _state(DosOpState::IDLE),
@@ -12,6 +21,7 @@ CbmDos1581::CbmDos1581()
       _bam2Dirty(false),
       _workIdx(0),
       _workLen(0),
+      _dirBufferOffset(0),
       _curTrack(0),
       _curSector(0),
       _nextTrack(0),
@@ -583,6 +593,7 @@ bool CbmDos1581::openChannel(uint8_t channel, const char *rawFilename, bool isWr
 
     if (_parsedName.isDirectory && !isWrite)
     {
+        _dirBufferOffset = 0;
         buildDirectoryHeaderBytes();
         _curTrack = 40;
         _curSector = 3;
@@ -775,6 +786,7 @@ void CbmDos1581::onSectorReadComplete(uint8_t track, uint8_t sector, const uint8
             _nextTrack = data[0];
             _nextSector = data[1];
             if (_workIdx >= _workLen) {
+                _dirBufferOffset += _workLen;
                 _workIdx = 0;
                 _workLen = 0;
             }
@@ -1295,8 +1307,8 @@ void CbmDos1581::buildDirectoryHeaderBytes()
     
     _workBuf[idx++] = 0x01;
     _workBuf[idx++] = 0x04;
-    _workBuf[idx++] = 0x01;
-    _workBuf[idx++] = 0x01;
+    _workBuf[idx++] = 0x00;
+    _workBuf[idx++] = 0x00;
     _workBuf[idx++] = 0x00;
     _workBuf[idx++] = 0x00;
     _workBuf[idx++] = 0x12;
@@ -1317,6 +1329,7 @@ void CbmDos1581::buildDirectoryHeaderBytes()
     _workBuf[idx++] = _secHeader[0x1A] ? _secHeader[0x1A] : 'D';
     _workBuf[idx++] = 0x00;
 
+    writeBasicLineLink(_workBuf, 2, _dirBufferOffset + idx);
     _workIdx = 0;
     _workLen = idx;
 }
@@ -1325,11 +1338,12 @@ void CbmDos1581::buildDirectoryEntryLine(const uint8_t *slot32)
 {
     if (static_cast<size_t>(_workLen) + 32U > sizeof(_workBuf))
         return;
-    uint16_t idx = _workLen;
+    uint16_t lineOffset = _workLen;
+    uint16_t idx = lineOffset;
 
     uint16_t blocks = slot32[30] | ((uint16_t)slot32[31] << 8);
-    _workBuf[idx++] = 0x01;
-    _workBuf[idx++] = 0x01;
+    _workBuf[idx++] = 0x00;
+    _workBuf[idx++] = 0x00;
     _workBuf[idx++] = (uint8_t)(blocks & 0xFF);
     _workBuf[idx++] = (uint8_t)((blocks >> 8) & 0xFF);
 
@@ -1382,6 +1396,7 @@ void CbmDos1581::buildDirectoryEntryLine(const uint8_t *slot32)
     _workBuf[idx++] = (rawType & 0x40) ? '<' : ' ';
     _workBuf[idx++] = 0x00;
 
+    writeBasicLineLink(_workBuf, lineOffset, _dirBufferOffset + idx);
     _workLen = idx;
 }
 
@@ -1389,13 +1404,15 @@ void CbmDos1581::buildDirectoryFooterBytes()
 {
     // If previous bytes in _workBuf have already been read, reset both index and length together!
     if (_workIdx >= _workLen) {
+        _dirBufferOffset += _workLen;
         _workIdx = 0;
         _workLen = 0;
     }
 
     uint16_t freeBlocks = countTotalFreeBlocks();
-    _workBuf[_workLen++] = 0x01; // Next-line link low
-    _workBuf[_workLen++] = 0x01; // Next-line link high
+    uint16_t lineOffset = _workLen;
+    _workBuf[_workLen++] = 0x00;
+    _workBuf[_workLen++] = 0x00;
     _workBuf[_workLen++] = static_cast<uint8_t>(freeBlocks & 0xFF);
     _workBuf[_workLen++] = static_cast<uint8_t>((freeBlocks >> 8) & 0xFF);
 
@@ -1404,6 +1421,7 @@ void CbmDos1581::buildDirectoryFooterBytes()
         _workBuf[_workLen++] = static_cast<uint8_t>(footer[i]);
     }
     _workBuf[_workLen++] = 0x00; // End of BASIC line
+    writeBasicLineLink(_workBuf, lineOffset, _dirBufferOffset + _workLen);
     _workBuf[_workLen++] = 0x00; // End of BASIC program (link low)
     _workBuf[_workLen++] = 0x00; // End of BASIC program (link high)
     _eofReached = true;

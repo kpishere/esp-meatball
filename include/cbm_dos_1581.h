@@ -129,6 +129,7 @@ private:
     uint8_t _workBuf[384]; // 32 bytes per entry, 32 byte footer + 8 entries + 32 byte footer
     uint16_t _workIdx;
     uint16_t _workLen;
+    uint32_t _dirBufferOffset;
 
     CbmParsedFilename _parsedName;
     CbmDirEntry _activeEntry;
