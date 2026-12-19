@@ -258,6 +258,7 @@ private:
     static volatile bool _backgroundWorkActive;
     static volatile bool _commandHoldActive;
     IecProtocolState _state = IecProtocolState::BUS_ERROR_TIMEOUT;
+    bool _queueOverflowError = false;
    
     // Tx substate
     IecTalkSubState _talkSubState = IecTalkSubState::FETCH_NEXT_BYTE;

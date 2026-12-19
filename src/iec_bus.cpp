@@ -252,6 +252,7 @@ void IecBus::poll() {
     InterruptEvent event{};
     while (true) {
         if (this->takeInterruptQueueOverflow()) {
+            _queueOverflowError = true;
             IecProtocolState pastState = _state;
             _state = IecProtocolState::BUS_ERROR_TIMEOUT;
             if (pastState == _state) {
@@ -700,9 +701,12 @@ void IecBus::stateToBurstWrite() {
 }
 
 void IecBus::stateToErrorTimeout() {
-    uint8_t errorDetail = _isTalker
+    uint32_t errorDetail = _isTalker
         ? static_cast<uint8_t>(static_cast<uint8_t>(_talkSubState) + 1)
         : 0;
+    if (_queueOverflowError) {
+        errorDetail |= 0x100; // High byte distinguishes interrupt-queue overflow.
+    }
 
     // 1. Release all open-collector lines immediately so the C64/C128 bus is never held down
     releaseClk();
@@ -732,6 +736,7 @@ void IecBus::stateToErrorTimeout() {
 
     // 6. Notify the reactor/UI/logging layer that an IEC timeout or reset occurred
     _reactor.postEvent(EventType::IEC_BUS_ERROR, _currentChannel, errorDetail);
+    _queueOverflowError = false;
 }
 
 void IecBus::stateToBusIdle() {
