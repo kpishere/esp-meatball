@@ -188,6 +188,9 @@ public:
     void begin(IecDeviceDelegate* delegate);
     void setDeviceId(uint8_t deviceId);
     uint8_t getDeviceId() const { return _deviceId; }
+    // Bracket background work only when the IEC state machine can safely hold the host off.
+    bool tryBeginBackgroundWork();
+    void endBackgroundWork();
 
     // ISR Hooks (must reside in IRAM)
     static void IRAM_ATTR onAtnChangeISR();
@@ -208,10 +211,20 @@ public:
     IecProtocolState getState() const noexcept { return _state; }
 
 private:
+    enum class ReceivePhase : uint8_t {
+        Inactive,
+        WaitReady,
+        WaitReadyAck,
+        WaitDataRising,
+        WaitDataFalling
+    };
+
     struct InterruptEvent {
         EventsPending type;
         uint32_t timestampUs;
         bool dataHigh;
+        bool readyForData;
+        bool responseDeferred;
     };
 
     static constexpr uint8_t INTERRUPT_QUEUE_SIZE = 64;
@@ -237,6 +250,9 @@ private:
     static volatile uint8_t _interruptQueueHead;
     static volatile uint8_t _interruptQueueTail;
     static volatile bool _interruptQueueOverflow;
+    static volatile ReceivePhase _isrReceivePhase;
+    static volatile uint8_t _isrRxBitCount;
+    static volatile bool _backgroundWorkActive;
     IecProtocolState _state = IecProtocolState::BUS_ERROR_TIMEOUT;
    
     // Tx substate
@@ -284,17 +300,20 @@ private:
                                             &&  (GPIP(PIN_IEC_DATA) != 0);}
 
     // State transition matrix
-    static void IRAM_ATTR queueInterruptEvent(EventsPending type, bool dataHigh = false);
+    static void IRAM_ATTR queueInterruptEvent(EventsPending type, bool dataHigh = false,
+                                              bool readyForData = false, bool responseDeferred = false);
     bool takeNextInterruptEvent(InterruptEvent& event);
     bool takeInterruptQueueOverflow();
+    void respondToDeferredReadyForData();
+    void synchronizeReceivePhase();
+    bool isBackgroundWorkSafe() const;
     void evaluateCurrentEvents(EventsPending currentEvent, uint32_t timestampUs, bool dataHigh,
-                               IecProtocolState& pastState);
+                               bool readyForData, bool responseDeferred, IecProtocolState& pastState);
     void handleStateTransition(IecProtocolState pastState);
 
     // State transitions 
     void handleIllegalTransition(IecProtocolState fromState, IecProtocolState toState);
     void stateToActiveRecv();
-    void prepareByteReceive();
     void stateToTalkLoop();
     void stateToBurstRead();
     void stateToBurstWrite();

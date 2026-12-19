@@ -188,17 +188,21 @@ void loop() {
     // Tier 1: Non-blocking IEC serial state machine
     iecBus.poll();
 
-    // Tier 1: Virtual 1581 DOS & deferred NFS channel manager
-    drive1581.poll();
+    if (iecBus.tryBeginBackgroundWork()) {
+        // The IEC bus is holding the host off while deferred work runs.
+        // Keep the hold active through Wi-Fi scheduling and serial logging.
+        drive1581.poll();
 
-    // Tier 1: Periodic NFSv3 RPC timeout & retry tick
-    nfsClient.tick();
+        // Tier 1: Periodic NFSv3 RPC timeout & retry tick
+        nfsClient.tick();
 
-    // Tier 1: Drain lock-free Reactor event queue (Logs + Routes to Drive1581)
-    reactor.poll(dispatchReactorEvent, &drive1581);
+        // Tier 1: Drain lock-free Reactor event queue (Logs + Routes to Drive1581)
+        reactor.poll(dispatchReactorEvent, &drive1581);
 
-    flushDebugLog();
+        flushDebugLog();
 
-    // Yield to ESP8266 lwIP background Wi-Fi/network tasks (prevents WDT reset)
-    yield();
+        // Yield to ESP8266 lwIP tasks only while IEC is safely holding the host off.
+        yield();
+        iecBus.endBackgroundWork();
+    }
 }

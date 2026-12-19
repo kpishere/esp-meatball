@@ -22,6 +22,9 @@ volatile IecBus::InterruptEvent IecBus::_interruptQueue[IecBus::INTERRUPT_QUEUE_
 volatile uint8_t IecBus::_interruptQueueHead = 0;
 volatile uint8_t IecBus::_interruptQueueTail = 0;
 volatile bool IecBus::_interruptQueueOverflow = false;
+volatile IecBus::ReceivePhase IecBus::_isrReceivePhase = IecBus::ReceivePhase::Inactive;
+volatile uint8_t IecBus::_isrRxBitCount = 0;
+volatile bool IecBus::_backgroundWorkActive = false;
 
 IecBus::IecBus(KernelReactor& reactor, uint8_t deviceId)
     : _reactor(reactor), 
@@ -34,6 +37,9 @@ void IecBus::begin(IecDeviceDelegate* delegate) {
         IecBus::_interruptQueueHead = 0;
         IecBus::_interruptQueueTail = 0;
         IecBus::_interruptQueueOverflow = false;
+        IecBus::_isrReceivePhase = ReceivePhase::Inactive;
+        IecBus::_isrRxBitCount = 0;
+        IecBus::_backgroundWorkActive = false;
     }
 
     // 1. Ensure all open-collector pins are strictly released (Hi-Z input, output latch 0)
@@ -64,7 +70,8 @@ void IecBus::setDeviceId(uint8_t deviceId) {
     }
 }
 
-void IRAM_ATTR IecBus::queueInterruptEvent(EventsPending type, bool dataHigh) {
+void IRAM_ATTR IecBus::queueInterruptEvent(EventsPending type, bool dataHigh,
+                                           bool readyForData, bool responseDeferred) {
     uint8_t head = IecBus::_interruptQueueHead;
     uint8_t next = (head + 1) & (INTERRUPT_QUEUE_SIZE - 1);
     if (next == IecBus::_interruptQueueTail) {
@@ -75,6 +82,8 @@ void IRAM_ATTR IecBus::queueInterruptEvent(EventsPending type, bool dataHigh) {
     IecBus::_interruptQueue[head].type = type;
     IecBus::_interruptQueue[head].timestampUs = micros();
     IecBus::_interruptQueue[head].dataHigh = dataHigh;
+    IecBus::_interruptQueue[head].readyForData = readyForData;
+    IecBus::_interruptQueue[head].responseDeferred = responseDeferred;
     IecBus::_interruptQueueHead = next;
 }
 
@@ -88,6 +97,8 @@ bool IecBus::takeNextInterruptEvent(InterruptEvent& event) {
     event.type = IecBus::_interruptQueue[tail].type;
     event.timestampUs = IecBus::_interruptQueue[tail].timestampUs;
     event.dataHigh = IecBus::_interruptQueue[tail].dataHigh;
+    event.readyForData = IecBus::_interruptQueue[tail].readyForData;
+    event.responseDeferred = IecBus::_interruptQueue[tail].responseDeferred;
     IecBus::_interruptQueueTail = (tail + 1) & (INTERRUPT_QUEUE_SIZE - 1);
     return true;
 }
@@ -103,19 +114,112 @@ bool IecBus::takeInterruptQueueOverflow() {
     return true;
 }
 
+void IecBus::respondToDeferredReadyForData() {
+    IrqLock lck;
+    IecBus::_isrRxBitCount = 0;
+    IecBus::_isrReceivePhase = ReceivePhase::WaitReadyAck;
+    releaseData();
+}
+
+void IecBus::synchronizeReceivePhase() {
+    IrqLock lck;
+    if (IecBus::_interruptQueueHead != IecBus::_interruptQueueTail ||
+        IecBus::_interruptQueueOverflow) {
+        return;
+    }
+
+    switch (_state) {
+        case IecProtocolState::ATN_ACTIVE_RECV:
+        case IecProtocolState::LISTEN_DATA_LOOP:
+            break;
+        default:
+            IecBus::_isrRxBitCount = 0;
+            IecBus::_isrReceivePhase = ReceivePhase::Inactive;
+            break;
+    }
+}
+
+bool IecBus::isBackgroundWorkSafe() const {
+    switch (_state) {
+        case IecProtocolState::BUS_IDLE:
+        case IecProtocolState::BUS_ERROR_TIMEOUT:
+            return (IecBus::_isrReceivePhase == ReceivePhase::Inactive) ||
+                   ((IecBus::_isrReceivePhase == ReceivePhase::WaitReady) && !readData());
+        case IecProtocolState::ATN_ACTIVE_RECV:
+            return false;
+        case IecProtocolState::LISTEN_DATA_LOOP:
+            return (IecBus::_isrReceivePhase == ReceivePhase::WaitReady) && !readData();
+        case IecProtocolState::TALK_DATA_LOOP:
+            return _talkSubState == IecTalkSubState::FETCH_NEXT_BYTE;
+        case IecProtocolState::BURST_READ_SECTOR:
+            return _burstReadSubState == IecBurstReadSubState::WAIT_HOST_CLK_TOGGLE &&
+                   _burstSectorBytePos == 0 && _burstReadSectorPtr == nullptr;
+        case IecProtocolState::BURST_WRITE_SECTOR:
+            return _burstWriteSubState == IecBurstWriteSubState::FLUSH_SECTOR_TO_STORAGE;
+        default:
+            return false;
+    }
+}
+
+bool IecBus::tryBeginBackgroundWork() {
+    IrqLock lck;
+    if (IecBus::_backgroundWorkActive || !this->isBackgroundWorkSafe()) {
+        return false;
+    }
+
+    IecBus::_backgroundWorkActive = true;
+    return true;
+}
+
+void IecBus::endBackgroundWork() {
+    IrqLock lck;
+    IecBus::_backgroundWorkActive = false;
+}
+
 void IRAM_ATTR IecBus::onAtnChangeISR() {
     if ( readAtn() ) {
         IecBus::queueInterruptEvent(EventsPending::AttnRising);
     } else {
+        pullDataLow();
+        IecBus::_isrRxBitCount = 0;
+        IecBus::_isrReceivePhase = ReceivePhase::WaitReady;
         IecBus::queueInterruptEvent(EventsPending::AttnFalling);
     }
 }
 
 void IRAM_ATTR IecBus::onClkChangeISR() {
     if ( readClk() ) {
-        IecBus::queueInterruptEvent(EventsPending::ClkRising, readData());
+        if (IecBus::_isrReceivePhase == ReceivePhase::WaitReady) {
+            bool responseDeferred = IecBus::_backgroundWorkActive;
+            if (!responseDeferred) {
+                releaseData();
+                IecBus::_isrReceivePhase = ReceivePhase::WaitReadyAck;
+            }
+            IecBus::queueInterruptEvent(EventsPending::ClkRising, false, true, responseDeferred);
+        } else if (IecBus::_isrReceivePhase == ReceivePhase::WaitDataRising) {
+            bool dataHigh = readData();
+            if (++IecBus::_isrRxBitCount >= 8) {
+                pullDataLow();
+                IecBus::_isrRxBitCount = 0;
+                IecBus::_isrReceivePhase = ReceivePhase::WaitReady;
+            } else {
+                IecBus::_isrReceivePhase = ReceivePhase::WaitDataFalling;
+            }
+            IecBus::queueInterruptEvent(EventsPending::ClkRising, dataHigh);
+        } else {
+            IecBus::queueInterruptEvent(EventsPending::ClkRising, readData());
+        }
     } else {
-        IecBus::queueInterruptEvent(EventsPending::ClkFalling);
+        if (IecBus::_isrReceivePhase == ReceivePhase::WaitReadyAck) {
+            IecBus::_isrRxBitCount = 0;
+            IecBus::_isrReceivePhase = ReceivePhase::WaitDataRising;
+            IecBus::queueInterruptEvent(EventsPending::ClkFalling, false, true);
+        } else {
+            if (IecBus::_isrReceivePhase == ReceivePhase::WaitDataFalling) {
+                IecBus::_isrReceivePhase = ReceivePhase::WaitDataRising;
+            }
+            IecBus::queueInterruptEvent(EventsPending::ClkFalling);
+        }
     }
 }
 
@@ -161,22 +265,26 @@ void IecBus::poll() {
             _state = IecProtocolState::BUS_IDLE;
             continue;
         } else {
-            this->evaluateCurrentEvents(event.type, event.timestampUs, event.dataHigh, pastState);
+            this->evaluateCurrentEvents(event.type, event.timestampUs, event.dataHigh,
+                                        event.readyForData, event.responseDeferred, pastState);
         }
 
         if (pastState != _state) {
             this->handleStateTransition(pastState);
         }
+        this->synchronizeReceivePhase();
     }
 
     IecProtocolState pastState = _state;
-    this->evaluateCurrentEvents(EventsPending::None, micros(), false, pastState);
+    this->evaluateCurrentEvents(EventsPending::None, micros(), false, false, false, pastState);
     if (pastState != _state) {
         this->handleStateTransition(pastState);
     }
+    this->synchronizeReceivePhase();
 }
 
 void IecBus::evaluateCurrentEvents(EventsPending currentEvent, uint32_t timestampUs, bool dataHigh,
+                                   bool readyForData, bool responseDeferred,
                                    IecProtocolState& pastState) {
     // 2. State-specific event evaluation
     switch (_state) {
@@ -188,14 +296,22 @@ void IecBus::evaluateCurrentEvents(EventsPending currentEvent, uint32_t timestam
             // C64 is clocking ATN command bytes (LISTEN, TALK, UNLISTEN, UNTALK, SECOND)
             if (currentEvent == EventsPending::ClkFalling) {
                 resetActivityTimer(timestampUs);
-                // Host pulls CLK low to signal "Ready-to-Send" (or EOI if >200us)
-                this->prepareByteReceive();
+                if (readyForData) {
+                    _bitCount = 0;
+                    _rxByte = 0;
+                    _waitingForBit0 = false;
+                }
             }
             if (currentEvent == EventsPending::ClkRising) {
                 resetActivityTimer(timestampUs);
-                // Host clocks each data bit on the rising edge of CLK, pull data low on full byte received to ACK
-                if (this->clockInBit(dataHigh)) {
-                    // Full 8-bit command received; decode address/role 
+                if (readyForData) {
+                    if (responseDeferred) {
+                        this->respondToDeferredReadyForData();
+                    }
+                    _waitingForBit0 = true;
+                    _rfdTimestampUs = responseDeferred ? micros() : timestampUs;
+                    _isEoi = false;
+                } else if (this->clockInBit(dataHigh)) {
                     this->decodeAtnCommand();
                 }
             }
@@ -216,12 +332,7 @@ void IecBus::evaluateCurrentEvents(EventsPending currentEvent, uint32_t timestam
 
         case IecProtocolState::LISTEN_DATA_LOOP:
             // Device is receiving normal serial data bytes from the C64
-            if (currentEvent == EventsPending::ClkFalling) {
-                resetActivityTimer(timestampUs);
-                // Host signals start of byte (release DATA to signal Ready-For-Data)
-                this->prepareByteReceive();
-            }
-            // 1. Test for EOI while waiting for the C64 to raise CLK for bit 0
+            // 1. Test for EOI while waiting for the host to acknowledge RFD
             if (_waitingForBit0 && !_isEoi &&
                 static_cast<int32_t>(timestampUs - _rfdTimestampUs) >= 200) {
                 _isEoi = true;
@@ -231,12 +342,24 @@ void IecBus::evaluateCurrentEvents(EventsPending currentEvent, uint32_t timestam
                 delayMicroseconds(60);
                 releaseData();
             }
+            if (currentEvent == EventsPending::ClkFalling) {
+                resetActivityTimer(timestampUs);
+                if (readyForData) {
+                    _bitCount = 0;
+                    _rxByte = 0;
+                    _waitingForBit0 = false;
+                }
+            }
             if (currentEvent == EventsPending::ClkRising) {
                 resetActivityTimer(timestampUs);
-                // 3. Once CLK rises for bit 0, stop checking EOI for this byte
-                _waitingForBit0 = false;
-                // Sample DATA bit on CLK rising edge
-                if (this->clockInBit(dataHigh)) {
+                if (readyForData) {
+                    if (responseDeferred) {
+                        this->respondToDeferredReadyForData();
+                    }
+                    _waitingForBit0 = true;
+                    _rfdTimestampUs = responseDeferred ? micros() : timestampUs;
+                    _isEoi = false;
+                } else if (this->clockInBit(dataHigh)) {
                     // 8 bits received: pull DATA low to ACK byte and push to buffer/reactor
                     EventsPending localEvent = this->completeReceivedByte();
 
@@ -597,7 +720,7 @@ void IecBus::stateToBusIdle() {
 
 void IecBus::stateToListenLoop() {
     // 1. Release CLK and SRQ so the C64/C128 host owns the clock line
-    //    Keep DATA pulled LOW ("not yet ready") until the host pulls CLK low for byte 0
+    //    Keep DATA pulled LOW until the host releases CLK to request data
     releaseClk();
     releaseSrq();
     pullDataLow();
@@ -643,19 +766,6 @@ void IecBus::handleIllegalTransition(IecProtocolState fromState, IecProtocolStat
     // 3. Force the state machine into BUS_ERROR_TIMEOUT and run its cleanup
     _state = IecProtocolState::BUS_ERROR_TIMEOUT;
     this->stateToErrorTimeout();
-}
-
-void IecBus::prepareByteReceive() {
-    _bitCount = 0;
-    _rxByte   = 0;
-    _isEoi    = false;
-    _waitingForBit0 = true;
-
-    // Tell the C64 we are Ready-For-Data (RFD) by letting DATA go HIGH
-    releaseData();
-
-    // Start the EOI timer at the exact moment DATA is released
-    _rfdTimestampUs = micros();
 }
 
 bool IecBus::clockInBit(bool dataHigh) {
