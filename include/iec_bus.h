@@ -46,7 +46,7 @@ constexpr inline bool operator==(IecAtnCommand lhs, uint8_t rhs) noexcept {
 }
 
 // ============================================================================
-// ISR Events trigging state transition in poll()
+// Timestamped ISR events replayed by poll()
 // ============================================================================
 
 enum class EventsPending : uint8_t {
@@ -208,6 +208,14 @@ public:
     IecProtocolState getState() const noexcept { return _state; }
 
 private:
+    struct InterruptEvent {
+        EventsPending type;
+        uint32_t timestampUs;
+        bool dataHigh;
+    };
+
+    static constexpr uint8_t INTERRUPT_QUEUE_SIZE = 64;
+
     // Device and context
     KernelReactor& _reactor;
     IecDeviceDelegate* _delegate = nullptr;
@@ -225,7 +233,10 @@ private:
     uint32_t _rfdTimestampUs = 0;
     uint32_t _stateActivityUs = 0;
     IecChannel _channels[16]{};
-    static volatile EventsPending _pendingIsr;
+    static volatile InterruptEvent _interruptQueue[INTERRUPT_QUEUE_SIZE];
+    static volatile uint8_t _interruptQueueHead;
+    static volatile uint8_t _interruptQueueTail;
+    static volatile bool _interruptQueueOverflow;
     IecProtocolState _state = IecProtocolState::BUS_ERROR_TIMEOUT;
    
     // Tx substate
@@ -273,7 +284,11 @@ private:
                                             &&  (GPIP(PIN_IEC_DATA) != 0);}
 
     // State transition matrix
-    void evaluateCurrentEvents(EventsPending currentEvents, IecProtocolState& pastState);
+    static void IRAM_ATTR queueInterruptEvent(EventsPending type, bool dataHigh = false);
+    bool takeNextInterruptEvent(InterruptEvent& event);
+    bool takeInterruptQueueOverflow();
+    void evaluateCurrentEvents(EventsPending currentEvent, uint32_t timestampUs, bool dataHigh,
+                               IecProtocolState& pastState);
     void handleStateTransition(IecProtocolState pastState);
 
     // State transitions 
@@ -289,13 +304,14 @@ private:
     void stateToTurnaroundTalk();
 
     // Standard IEC Bit-Bang Byte Primitives
-    bool clockInBit();
+    bool clockInBit(bool dataHigh);
     void decodeAtnCommand();
     void closeChannel(uint8_t channel);
     EventsPending completeReceivedByte(); 
     EventsPending finalizeOpenOrCommand(uint8_t channel);
-    inline void resetActivityTimer() { _stateActivityUs = micros(); } 
+    inline void resetActivityTimer(uint32_t timestampUs = micros()) { _stateActivityUs = timestampUs; }
     bool hasTimedOut() const;
+    bool hasTimedOut(uint32_t timestampUs) const;
 
     // Communicating methods
     bool serviceTalkByteTransfer();

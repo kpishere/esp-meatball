@@ -18,8 +18,10 @@ struct IrqLock {
     IrqLock& operator=(const IrqLock&) = delete;
 };
 
-// In src/iec_bus.cpp (at file scope)
-volatile EventsPending IecBus::_pendingIsr = EventsPending::None;
+volatile IecBus::InterruptEvent IecBus::_interruptQueue[IecBus::INTERRUPT_QUEUE_SIZE]{};
+volatile uint8_t IecBus::_interruptQueueHead = 0;
+volatile uint8_t IecBus::_interruptQueueTail = 0;
+volatile bool IecBus::_interruptQueueOverflow = false;
 
 IecBus::IecBus(KernelReactor& reactor, uint8_t deviceId)
     : _reactor(reactor), 
@@ -27,6 +29,12 @@ IecBus::IecBus(KernelReactor& reactor, uint8_t deviceId)
 
 void IecBus::begin(IecDeviceDelegate* delegate) {
     _delegate = delegate;
+    {
+        IrqLock lck;
+        IecBus::_interruptQueueHead = 0;
+        IecBus::_interruptQueueTail = 0;
+        IecBus::_interruptQueueOverflow = false;
+    }
 
     // 1. Ensure all open-collector pins are strictly released (Hi-Z input, output latch 0)
     pinMode(PIN_IEC_ATN, INPUT_PULLUP);
@@ -56,76 +64,120 @@ void IecBus::setDeviceId(uint8_t deviceId) {
     }
 }
 
+void IRAM_ATTR IecBus::queueInterruptEvent(EventsPending type, bool dataHigh) {
+    uint8_t head = IecBus::_interruptQueueHead;
+    uint8_t next = (head + 1) & (INTERRUPT_QUEUE_SIZE - 1);
+    if (next == IecBus::_interruptQueueTail) {
+        IecBus::_interruptQueueOverflow = true;
+        return;
+    }
+
+    IecBus::_interruptQueue[head].type = type;
+    IecBus::_interruptQueue[head].timestampUs = micros();
+    IecBus::_interruptQueue[head].dataHigh = dataHigh;
+    IecBus::_interruptQueueHead = next;
+}
+
+bool IecBus::takeNextInterruptEvent(InterruptEvent& event) {
+    IrqLock lck;
+    uint8_t tail = IecBus::_interruptQueueTail;
+    if (tail == IecBus::_interruptQueueHead) {
+        return false;
+    }
+
+    event.type = IecBus::_interruptQueue[tail].type;
+    event.timestampUs = IecBus::_interruptQueue[tail].timestampUs;
+    event.dataHigh = IecBus::_interruptQueue[tail].dataHigh;
+    IecBus::_interruptQueueTail = (tail + 1) & (INTERRUPT_QUEUE_SIZE - 1);
+    return true;
+}
+
+bool IecBus::takeInterruptQueueOverflow() {
+    IrqLock lck;
+    if (!IecBus::_interruptQueueOverflow) {
+        return false;
+    }
+
+    IecBus::_interruptQueueOverflow = false;
+    IecBus::_interruptQueueTail = IecBus::_interruptQueueHead;
+    return true;
+}
+
 void IRAM_ATTR IecBus::onAtnChangeISR() {
     if ( readAtn() ) {
-        // HI: ATN was released
-        IecBus::_pendingIsr |= EventsPending::AttnRising;
+        IecBus::queueInterruptEvent(EventsPending::AttnRising);
     } else {
-        // LO: ATN was asserted
-        IecBus::_pendingIsr |= EventsPending::AttnFalling;
-        // pullDataLow(); // To be seen if necessary
+        IecBus::queueInterruptEvent(EventsPending::AttnFalling);
     }
 }
 
 void IRAM_ATTR IecBus::onClkChangeISR() {
     if ( readClk() ) {
-        // HI: ATN was released
-        IecBus::_pendingIsr |= EventsPending::ClkRising;
+        IecBus::queueInterruptEvent(EventsPending::ClkRising, readData());
     } else {
-        // LO: ATN was asserted
-        IecBus::_pendingIsr |= EventsPending::ClkFalling;
-        // pullDataLow(); // To be seen if necessary
+        IecBus::queueInterruptEvent(EventsPending::ClkFalling);
     }
-
-    IecBus::_pendingIsr |= EventsPending::ClkRising;
 }
 
 void IRAM_ATTR IecBus::onResetFallingISR() {
-    IecBus::_pendingIsr |= EventsPending::ResetFalling;
+    IecBus::queueInterruptEvent(EventsPending::ResetFalling);
 }
 
 void IecBus::poll() {
-    EventsPending currentEvents;
-    {
-        IrqLock lck;
-        currentEvents = IecBus::_pendingIsr;
-        IecBus::_pendingIsr = EventsPending::None;   
+    InterruptEvent event{};
+    while (true) {
+        if (this->takeInterruptQueueOverflow()) {
+            IecProtocolState pastState = _state;
+            _state = IecProtocolState::BUS_ERROR_TIMEOUT;
+            if (pastState == _state) {
+                this->stateToErrorTimeout();
+            } else {
+                this->handleStateTransition(pastState);
+            }
+        }
+
+        if (!this->takeNextInterruptEvent(event)) {
+            break;
+        }
+
+        IecProtocolState pastState = _state;
+        if (event.type == EventsPending::AttnFalling) {
+            resetActivityTimer(event.timestampUs);
+            _reactor.postEvent(EventType::IEC_ATN_ASSERTED, static_cast<uint8_t>(pastState), 0);
+            _state = IecProtocolState::ATN_ACTIVE_RECV;
+
+            if (pastState == IecProtocolState::ATN_ACTIVE_RECV) {
+                this->stateToActiveRecv();
+                continue;
+            }
+        } else if (event.type == EventsPending::ResetFalling) {
+            resetActivityTimer(event.timestampUs);
+            _reactor.postEvent(EventType::IEC_RESET_ASSERTED, static_cast<uint8_t>(pastState), 0);
+            _isListener = false;
+            _isTalker   = false;
+            for (auto& ch : _channels) {
+                ch.reset();
+            }
+            _state = IecProtocolState::BUS_IDLE;
+            continue;
+        } else {
+            this->evaluateCurrentEvents(event.type, event.timestampUs, event.dataHigh, pastState);
+        }
+
+        if (pastState != _state) {
+            this->handleStateTransition(pastState);
+        }
     }
 
     IecProtocolState pastState = _state;
-
-    // The global ATTN and RESET events
-    if (has_flag(currentEvents, EventsPending::AttnFalling)) {
-        resetActivityTimer();
-        _reactor.postEvent(EventType::IEC_ATN_ASSERTED, static_cast<uint8_t>(pastState), 0);
-        _state = IecProtocolState::ATN_ACTIVE_RECV;
-        
-        // Handle re-entry if ATN fell again while already in ATN_ACTIVE_RECV
-        if (pastState == IecProtocolState::ATN_ACTIVE_RECV) {
-            this->stateToActiveRecv();
-            return;
-        }
-    } else if (has_flag(currentEvents, EventsPending::ResetFalling)) {
-        resetActivityTimer();
-        _reactor.postEvent(EventType::IEC_RESET_ASSERTED, static_cast<uint8_t>(pastState), 0);
-        _isListener = false;
-        _isTalker   = false;
-        for (auto& ch : _channels) {
-            ch.reset();
-        }    
-        _state = IecProtocolState::BUS_IDLE;
-        return;
-    } else {
-        // 2. Normal state-driven logic updates _state based on currentEvents
-        this->evaluateCurrentEvents(currentEvents, pastState);
-    }
-    // 3. Transition matrix executes entry/exit actions for any state change
+    this->evaluateCurrentEvents(EventsPending::None, micros(), false, pastState);
     if (pastState != _state) {
         this->handleStateTransition(pastState);
     }
 }
 
-void IecBus::evaluateCurrentEvents(EventsPending currentEvents, IecProtocolState& pastState) {
+void IecBus::evaluateCurrentEvents(EventsPending currentEvent, uint32_t timestampUs, bool dataHigh,
+                                   IecProtocolState& pastState) {
     // 2. State-specific event evaluation
     switch (_state) {
         case IecProtocolState::BUS_IDLE:
@@ -134,21 +186,21 @@ void IecBus::evaluateCurrentEvents(EventsPending currentEvents, IecProtocolState
 
         case IecProtocolState::ATN_ACTIVE_RECV:
             // C64 is clocking ATN command bytes (LISTEN, TALK, UNLISTEN, UNTALK, SECOND)
-            if (has_flag(currentEvents, EventsPending::ClkFalling)) {
-                resetActivityTimer();
+            if (currentEvent == EventsPending::ClkFalling) {
+                resetActivityTimer(timestampUs);
                 // Host pulls CLK low to signal "Ready-to-Send" (or EOI if >200us)
                 this->prepareByteReceive();
             }
-            if (has_flag(currentEvents, EventsPending::ClkRising)) {
-                resetActivityTimer();
+            if (currentEvent == EventsPending::ClkRising) {
+                resetActivityTimer(timestampUs);
                 // Host clocks each data bit on the rising edge of CLK, pull data low on full byte received to ACK
-                if (this->clockInBit()) {
+                if (this->clockInBit(dataHigh)) {
                     // Full 8-bit command received; decode address/role 
                     this->decodeAtnCommand();
                 }
             }
-            if (has_flag(currentEvents, EventsPending::AttnRising)) {
-                resetActivityTimer();
+            if (currentEvent == EventsPending::AttnRising) {
+                resetActivityTimer(timestampUs);
                 pastState = IecProtocolState::ATN_ACTIVE_RECV;
                 // Host released ATN; switch bus role based on decoded ATN command
                 if (_isListener) {
@@ -164,13 +216,14 @@ void IecBus::evaluateCurrentEvents(EventsPending currentEvents, IecProtocolState
 
         case IecProtocolState::LISTEN_DATA_LOOP:
             // Device is receiving normal serial data bytes from the C64
-            if (has_flag(currentEvents, EventsPending::ClkFalling)) {
-                resetActivityTimer();
+            if (currentEvent == EventsPending::ClkFalling) {
+                resetActivityTimer(timestampUs);
                 // Host signals start of byte (release DATA to signal Ready-For-Data)
                 this->prepareByteReceive();
             }
             // 1. Test for EOI while waiting for the C64 to raise CLK for bit 0
-            if (_waitingForBit0 && !_isEoi && (micros() - _rfdTimestampUs >= 200)) {
+            if (_waitingForBit0 && !_isEoi &&
+                static_cast<int32_t>(timestampUs - _rfdTimestampUs) >= 200) {
                 _isEoi = true;
 
                 // 2. Respond to talker: pulse DATA low for ~60us to acknowledge EOI
@@ -178,12 +231,12 @@ void IecBus::evaluateCurrentEvents(EventsPending currentEvents, IecProtocolState
                 delayMicroseconds(60);
                 releaseData();
             }
-            if (has_flag(currentEvents, EventsPending::ClkRising)) {
-                resetActivityTimer();
+            if (currentEvent == EventsPending::ClkRising) {
+                resetActivityTimer(timestampUs);
                 // 3. Once CLK rises for bit 0, stop checking EOI for this byte
                 _waitingForBit0 = false;
                 // Sample DATA bit on CLK rising edge
-                if (this->clockInBit()) {
+                if (this->clockInBit(dataHigh)) {
                     // 8 bits received: pull DATA low to ACK byte and push to buffer/reactor
                     EventsPending localEvent = this->completeReceivedByte();
 
@@ -197,7 +250,7 @@ void IecBus::evaluateCurrentEvents(EventsPending currentEvents, IecProtocolState
                     }
                 }
             }
-            if (this->hasTimedOut()) {
+            if (this->hasTimedOut(timestampUs)) {
                 pastState = IecProtocolState::LISTEN_DATA_LOOP;
                 _state = IecProtocolState::BUS_ERROR_TIMEOUT;
             }
@@ -205,12 +258,12 @@ void IecBus::evaluateCurrentEvents(EventsPending currentEvents, IecProtocolState
 
         case IecProtocolState::TURNAROUND_TO_TALK:
             // Wait for C64 to release CLK (ClkRising) and pull DATA low
-            if (has_flag(currentEvents, EventsPending::ClkRising)) {
-                resetActivityTimer();
+            if (currentEvent == EventsPending::ClkRising) {
+                resetActivityTimer(timestampUs);
                 // Host relinquished CLK; device now pulls CLK low and releases DATA
                 pastState = IecProtocolState::TURNAROUND_TO_TALK;
                 _state = IecProtocolState::TALK_DATA_LOOP;
-            } else if (this->hasTimedOut()) {
+            } else if (this->hasTimedOut(timestampUs)) {
                 pastState = IecProtocolState::TURNAROUND_TO_TALK;
                 _state = IecProtocolState::BUS_ERROR_TIMEOUT;
             }
@@ -224,7 +277,7 @@ void IecBus::evaluateCurrentEvents(EventsPending currentEvents, IecProtocolState
                 _isTalker = false;
                 pastState = IecProtocolState::TALK_DATA_LOOP;
                 _state    = IecProtocolState::BUS_IDLE;
-            } else if (this->hasTimedOut()) {
+            } else if (this->hasTimedOut(timestampUs)) {
                 pastState = IecProtocolState::TALK_DATA_LOOP;
                 _state = IecProtocolState::BUS_ERROR_TIMEOUT;
             }
@@ -235,7 +288,7 @@ void IecBus::evaluateCurrentEvents(EventsPending currentEvents, IecProtocolState
             if (this->serviceBurstReadTransfer()) {
                 pastState = IecProtocolState::BURST_READ_SECTOR;
                 _state = IecProtocolState::BUS_IDLE;
-            } else if (this->hasTimedOut()) {
+            } else if (this->hasTimedOut(timestampUs)) {
                 pastState = IecProtocolState::BURST_READ_SECTOR;
                 _state = IecProtocolState::BUS_ERROR_TIMEOUT;
             }
@@ -248,7 +301,7 @@ void IecBus::evaluateCurrentEvents(EventsPending currentEvents, IecProtocolState
                 pastState = IecProtocolState::BURST_WRITE_SECTOR;
                 _state = IecProtocolState::BUS_IDLE;
             } else if ( _state == IecProtocolState::BUS_ERROR_TIMEOUT // serviceBurstWriteTransfer() can set timeout
-                || this->hasTimedOut()  
+                || this->hasTimedOut(timestampUs)
             ) {
                 pastState = IecProtocolState::BURST_WRITE_SECTOR;
                 _state = IecProtocolState::BUS_ERROR_TIMEOUT;
@@ -257,7 +310,7 @@ void IecBus::evaluateCurrentEvents(EventsPending currentEvents, IecProtocolState
 
         case IecProtocolState::BUS_ERROR_TIMEOUT:
             // Hold error state briefly or recover immediately once lines are clear
-            if (this->hasTimedOut() && this->isBusClear()) {
+            if (this->hasTimedOut(timestampUs) && this->isBusClear()) {
                 _state = IecProtocolState::BUS_IDLE;
             }
             break;
@@ -605,13 +658,9 @@ void IecBus::prepareByteReceive() {
     _rfdTimestampUs = micros();
 }
 
-bool IecBus::clockInBit() {
-    // 1. Read the current state of the DATA line (HIGH = 1, LOW = 0)
-    // Using direct ESP8266 register read for speed (for GPIO 0-15)
-    uint8_t bit = IecBus::readData();
-
-    // 2. Shift the bit into the accumulator (Commodore IEC is LSB-first)
-    _rxByte |= (bit << _bitCount);
+bool IecBus::clockInBit(bool dataHigh) {
+    // Shift the bit into the accumulator (Commodore IEC is LSB-first)
+    _rxByte |= (static_cast<uint8_t>(dataHigh) << _bitCount);
     _bitCount++;
 
     // 3. Check if a complete 8-bit byte has arrived
@@ -828,6 +877,10 @@ EventsPending IecBus::finalizeOpenOrCommand(uint8_t channel) {
 }
 
 bool IecBus::hasTimedOut() const {
+    return this->hasTimedOut(micros());
+}
+
+bool IecBus::hasTimedOut(uint32_t timestampUs) const {
     uint32_t timeoutUs = 0;
 
     switch (_state) {
@@ -857,8 +910,8 @@ bool IecBus::hasTimedOut() const {
             break;
     }
 
-    // Unsigned subtraction handles 32-bit micros() rollover (~71.6 mins) safely
-    return (micros() - _stateActivityUs) >= timeoutUs;
+    return static_cast<int32_t>(timestampUs - _stateActivityUs) >=
+           static_cast<int32_t>(timeoutUs);
 }
 
 // ============================================================================
