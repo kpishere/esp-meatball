@@ -22,6 +22,7 @@ CbmDos1581::CbmDos1581()
       _workIdx(0),
       _workLen(0),
       _dirBufferOffset(0),
+      _activeChannel(0xFF),
       _curTrack(0),
       _curSector(0),
       _nextTrack(0),
@@ -584,6 +585,7 @@ bool CbmDos1581::openChannel(uint8_t channel, const char *rawFilename, bool isWr
     if (_errCode == 34)
         return false;
 
+    _activeChannel = channel;
     _eofReached = false;
     _dirSectorInFlight = false;
     _workIdx = 0;
@@ -650,6 +652,11 @@ void CbmDos1581::closeChannel(uint8_t channel)
         return;
     }
     _state = DosOpState::IDLE;
+    _activeChannel = 0xFF;
+    _workIdx = 0;
+    _workLen = 0;
+    _eofReached = false;
+    _dirSectorInFlight = false;
 }
 
 IecReadResult CbmDos1581::readNextByte(uint8_t channel, uint8_t &outByte, bool &outEoi)

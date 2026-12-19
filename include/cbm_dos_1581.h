@@ -91,6 +91,12 @@ public:
 
     uint8_t getLastErrorCode() const { return _errCode; }
     const char* getStatusString();
+    bool isReadActiveOnChannel(uint8_t channel) const {
+        return _activeChannel == channel &&
+               (_state == DosOpState::DIR_READ_SECTOR ||
+                _state == DosOpState::LOAD_FIND_DIR ||
+                _state == DosOpState::LOAD_READ_DATA);
+    }
 
     bool isBusy() const {
         return _state == DosOpState::MOUNT_READ_HEADER ||
@@ -130,6 +136,7 @@ private:
     uint16_t _workIdx;
     uint16_t _workLen;
     uint32_t _dirBufferOffset;
+    uint8_t _activeChannel;
 
     CbmParsedFilename _parsedName;
     CbmDirEntry _activeEntry;

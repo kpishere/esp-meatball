@@ -81,6 +81,26 @@ void Drive1581::poll() {
         return;
     }
 
+    // Closing a read before EOI must cancel its DOS state or later opens stay blocked.
+    for (uint8_t ch = 0; ch < 15; ++ch) {
+        uint16_t channelMask = static_cast<uint16_t>(1U << ch);
+        if ((pendingCloseMask_ & channelMask) && dos_.isReadActiveOnChannel(ch)) {
+            pendingCloseMask_ &= ~channelMask;
+            deferredSectorRead_ = false;
+            cancelledReadAwaitingNfs_ = !nfsClient_.isReady();
+            dos_.closeChannel(ch);
+            return;
+        }
+    }
+
+    // Drain an abandoned NFS reply before allowing another read to own the DOS state.
+    if (cancelledReadAwaitingNfs_) {
+        if (!nfsClient_.isReady()) {
+            return;
+        }
+        cancelledReadAwaitingNfs_ = false;
+    }
+
     // 2. Retry any deferred NFS I/O that previously yielded due to Wi-Fi/NFS client busy
     if (deferredSectorRead_) {
         if (this->requestSectorRead(activeTrack_, activeSector_)) {

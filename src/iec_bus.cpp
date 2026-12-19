@@ -879,10 +879,16 @@ void IecBus::closeChannel(uint8_t channel) {
         for (uint8_t ch = 0; ch < 15; ++ch) {
             if (_channels[ch].isOpen) {
                 _channels[ch].reset();
+                if (_delegate) {
+                    _delegate->onIecClose(ch);
+                }
                 _reactor.postEvent(EventType::IEC_CHANNEL_CLOSED, ch, 0);
             }
         }
         _channels[channel].reset();
+        if (_delegate) {
+            _delegate->onIecClose(channel);
+        }
         _reactor.postEvent(EventType::IEC_CHANNEL_CLOSED, channel, 0);
         return;
     }
@@ -890,6 +896,9 @@ void IecBus::closeChannel(uint8_t channel) {
     // Standard data channel (0 = LOAD, 1 = SAVE, 2..14 = general sequential/relative files)
     if (_channels[channel].isOpen) {
         _channels[channel].reset();
+        if (_delegate) {
+            _delegate->onIecClose(channel);
+        }
         _reactor.postEvent(EventType::IEC_CHANNEL_CLOSED, channel, 0);
     }
 }

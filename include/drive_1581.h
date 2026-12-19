@@ -108,6 +108,7 @@ private:
     bool deferredSectorRead_  = false;
     bool deferredSectorWrite_ = false;
     bool deferredDirRead_     = false;
+    bool cancelledReadAwaitingNfs_ = false;
     bool nfsStartPending_      = false;
     bool nfsCommandAwaitingResult_ = false;
     static constexpr uint8_t PENDING_CHANNEL15_COMMAND_COUNT = 4;
