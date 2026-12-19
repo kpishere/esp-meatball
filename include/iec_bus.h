@@ -73,6 +73,21 @@ inline void operator|=(volatile EventsPending& lhs, EventsPending rhs) noexcept 
     lhs = static_cast<EventsPending>(static_cast<T>(lhs) | static_cast<T>(rhs));
 }
 
+inline EventsPending operator~(EventsPending rhs) noexcept {
+    using T = std::underlying_type_t<EventsPending>;
+    return static_cast<EventsPending>(~static_cast<T>(rhs));
+}
+
+inline void operator&=(EventsPending& lhs, EventsPending rhs) noexcept {
+    using T = std::underlying_type_t<EventsPending>;
+    lhs = static_cast<EventsPending>(static_cast<T>(lhs) & static_cast<T>(rhs));
+}
+
+inline void clearFlag(volatile EventsPending& flags, EventsPending flagToClear) noexcept {
+    using T = std::underlying_type_t<EventsPending>;
+    flags = static_cast<EventsPending>(static_cast<T>(flags) & ~static_cast<T>(flagToClear));
+}
+
 // Helper function for clean boolean checks
 inline bool has_flag(volatile EventsPending value, EventsPending flag) noexcept {
     using T = std::underlying_type_t<EventsPending>;
