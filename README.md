@@ -124,6 +124,8 @@ Rename a file (new name first, existing name second):
 OPEN 15,8,15,"R0:NEWNAME=OLDNAME":CLOSE 15
 ```
 
+Rename matching is case-insensitive, and the new directory name preserves case after PETSCII-to-ASCII conversion.
+
 Validate the disk:
 
 ```basic
