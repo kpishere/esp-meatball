@@ -255,6 +255,7 @@ bool NfsClient::hasD81Extension(const char* name) {
 }
 
 void NfsClient::begin(const char* serverHost, const char* exportPath, const char* imageName) {
+    nextXid_ = ESP.random();
     memset(serverHost_, 0, sizeof(serverHost_));
     memset(exportPath_, 0, sizeof(exportPath_));
     memset(imageName_, 0, sizeof(imageName_));
@@ -264,6 +265,8 @@ void NfsClient::begin(const char* serverHost, const char* exportPath, const char
 
     debugLogPrintf("[NFS] Mounting host='%s' export='%s' img='%s'",
         serverHost_, exportPath_, imageName_);
+    debugLogPrintf("[NFS] RPC XID seed=%08lX",
+                   static_cast<unsigned long>(nextXid_));
 
     mountPort_ = 0;
     nfsPort_ = 0;

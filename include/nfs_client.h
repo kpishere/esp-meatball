@@ -104,7 +104,7 @@ private:
     NfsFileHandle imageFh_;
 
     NfsState state_ = NfsState::UNINITIALIZED;
-    uint32_t nextXid_ = 0x15810001;
+    uint32_t nextXid_ = 0;
     uint32_t pendingXid_ = 0;
     uint32_t lastTxMs_ = 0;
     uint8_t retryCount_ = 0;
