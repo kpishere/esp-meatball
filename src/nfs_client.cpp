@@ -456,16 +456,20 @@ void NfsClient::sendWriteRequest() {
     pendingXid_ = nextXid_++;
     w.putRpcHeader(pendingXid_, NFS_PROG, NFS_VERS, NFSPROC3_WRITE);
     w.putOpaque(imageFh_.data, imageFh_.len);
+    size_t offsetField = w.size();
     w.putU64(static_cast<uint64_t>(activeOffset_));
     w.putU32(activeLength_);
     w.putU32(FILE_SYNC);
+    size_t dataLengthField = w.size();
     w.putOpaque(activeWriteBuf_, activeLength_);
     if (w.ok()) {
         if (activeOffset_ == D81_DIR_SECTOR_OFFSET && activeLength_ > 130) {
-            debugLogPrintf("[NFS WRITE] dir offset=%lu len=%lu byte130=%02X",
-                           static_cast<unsigned long>(activeOffset_),
-                           static_cast<unsigned long>(activeLength_),
-                           static_cast<unsigned>(activeWriteBuf_[130]));
+            debugLogPrintf("[NFS WRITE] RPC offset bytes=%02X%02X%02X%02X len=%02X%02X%02X%02X byte130=%02X",
+                           pkt[offsetField + 4], pkt[offsetField + 5],
+                           pkt[offsetField + 6], pkt[offsetField + 7],
+                           pkt[dataLengthField], pkt[dataLengthField + 1],
+                           pkt[dataLengthField + 2], pkt[dataLengthField + 3],
+                           pkt[dataLengthField + 4 + 130]);
         }
         transmitPacket(nfsPort_, pkt, w.size());
     }
