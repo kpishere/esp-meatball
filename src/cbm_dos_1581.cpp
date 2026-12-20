@@ -840,6 +840,13 @@ void CbmDos1581::onSectorReadComplete(uint8_t track, uint8_t sector, const uint8
                     extractPetsciiName(&entry[5], candidate);
                     if (matchWildcard(_parsedName.name, candidate))
                     {
+                        debugLogPrintf("[DOS LOAD] match '%s' type=%02X start=%u/%u blocks=%u",
+                                       candidate,
+                                       static_cast<unsigned>(entry[2]),
+                                       static_cast<unsigned>(entry[3]),
+                                       static_cast<unsigned>(entry[4]),
+                                       static_cast<unsigned>(entry[30] |
+                                           (static_cast<uint16_t>(entry[31]) << 8)));
                         _curTrack = entry[3];
                         _curSector = entry[4];
                         _state = DosOpState::LOAD_READ_DATA;
@@ -865,6 +872,13 @@ void CbmDos1581::onSectorReadComplete(uint8_t track, uint8_t sector, const uint8
         {
             _nextTrack = data[0];
             _nextSector = data[1];
+            debugLogPrintf("[DOS LOAD] data T=%u S=%u next=%u/%u first=%02X%02X",
+                           static_cast<unsigned>(track),
+                           static_cast<unsigned>(sector),
+                           static_cast<unsigned>(_nextTrack),
+                           static_cast<unsigned>(_nextSector),
+                           static_cast<unsigned>(data[2]),
+                           static_cast<unsigned>(data[3]));
             if (_nextTrack == 0)
             {
                 uint8_t validBytes = (_nextSector >= 1) ? (_nextSector - 1) : 0;

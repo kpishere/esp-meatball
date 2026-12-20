@@ -1,4 +1,5 @@
 #include "iec_bus.h"
+#include "debug_log.h"
 
 struct IrqLock {
     uint32_t _savedPs;
@@ -704,6 +705,13 @@ void IecBus::stateToErrorTimeout() {
     uint32_t errorDetail = _isTalker
         ? static_cast<uint8_t>(static_cast<uint8_t>(_talkSubState) + 1)
         : 0;
+    if (_isTalker) {
+        debugLogPrintf("[IEC TALK TIMEOUT] ch=%u substate=%u byte=%02X bit=%u",
+                       static_cast<unsigned>(_currentChannel),
+                       static_cast<unsigned>(_talkSubState),
+                       static_cast<unsigned>(_txByte),
+                       static_cast<unsigned>(_txBitIndex));
+    }
     if (_queueOverflowError) {
         errorDetail |= 0x100; // High byte distinguishes interrupt-queue overflow.
     }
