@@ -256,6 +256,7 @@ bool NfsClient::hasD81Extension(const char* name) {
 
 void NfsClient::begin(const char* serverHost, const char* exportPath, const char* imageName) {
     nextXid_ = ESP.random();
+    imageSize_ = 0;
     memset(serverHost_, 0, sizeof(serverHost_));
     memset(exportPath_, 0, sizeof(exportPath_));
     memset(imageName_, 0, sizeof(imageName_));
@@ -295,6 +296,7 @@ void NfsClient::begin(const char* serverHost, const char* exportPath, const char
 bool NfsClient::selectImage(const char* imageName) {
     if (exportFh_.len == 0 || nfsPort_ == 0) return false;
     strncpy(imageName_, imageName, sizeof(imageName_) - 1);
+    imageSize_ = 0;
     imageFh_.clear();
     retryCount_ = 0;
     state_ = NfsState::LOOKING_UP_IMAGE;
@@ -623,8 +625,10 @@ void NfsClient::handleLookupReply(const uint8_t* payload, size_t len) {
     uint32_t mtimeSec = 0;
     uint32_t mtimeNsec = 0;
     bool attrsPresent = false;
+    imageSize_ = 0;
     if (r.getPostOpAttr(fileId, size, mtimeSec, mtimeNsec, attrsPresent) &&
         attrsPresent) {
+        imageSize_ = size;
         debugLogPrintf("[NFS LOOKUP] img=%s fhlen=%lu fileid=%llu size=%llu mtime=%lu.%09lu",
                        imageName_, static_cast<unsigned long>(imageFh_.len),
                        static_cast<unsigned long long>(fileId),

@@ -80,6 +80,7 @@ public:
 
     NfsState getState() const { return state_; }
     bool isReady() const { return state_ == NfsState::READY; }
+    uint64_t getImageSize() const { return imageSize_; }
 
     // Directory listing results
     uint8_t getDirEntryCount() const { return dirEntryCount_; }
@@ -102,6 +103,7 @@ private:
 
     NfsFileHandle exportFh_;
     NfsFileHandle imageFh_;
+    uint64_t imageSize_ = 0;
 
     NfsState state_ = NfsState::UNINITIALIZED;
     uint32_t nextXid_ = 0;

@@ -10,6 +10,19 @@ namespace {
     constexpr uint32_t D81_TOTAL_BYTES = 819200UL; // 80 tracks * 40 sectors * 256 bytes
     constexpr uint32_t D81_TRACK_BYTES = 40U * 256U;
 
+    bool hasD64Extension(const char* name) {
+        if (name == nullptr) return false;
+        size_t length = strlen(name);
+        return length >= 4 && strcasecmp(name + length - 4, ".D64") == 0;
+    }
+
+    uint8_t d64SectorsOnTrack(uint8_t track) {
+        if (track <= 17) return 21;
+        if (track <= 24) return 19;
+        if (track <= 30) return 18;
+        return 17;
+    }
+
     void appendU16LE(uint8_t* buf, size_t& pos, uint16_t val) {
         buf[pos++] = val & 0xFF;
         buf[pos++] = (val >> 8) & 0xFF;
@@ -56,6 +69,64 @@ void Drive1581::begin() {
     }
     loadConfig();
     dos_.attachStorage(this);
+    dos1541_.attachStorage(this);
+}
+
+bool Drive1581::dosBusy() const {
+    return d64Mode_ ? dos1541_.isBusy() : dos_.isBusy();
+}
+
+bool Drive1581::dosSystemMounted() const {
+    return d64Mode_ ? dos1541_.isSystemMounted() : dos_.isSystemMounted();
+}
+
+bool Drive1581::dosReadActiveOnChannel(uint8_t channel) const {
+    return d64Mode_ ? dos1541_.isReadActiveOnChannel(channel)
+                    : dos_.isReadActiveOnChannel(channel);
+}
+
+void Drive1581::dosCloseChannel(uint8_t channel) {
+    if (d64Mode_) dos1541_.closeChannel(channel);
+    else dos_.closeChannel(channel);
+}
+
+bool Drive1581::dosOpenChannel(uint8_t channel, const char* name, bool isWrite) {
+    return d64Mode_ ? dos1541_.openChannel(channel, name, isWrite)
+                    : dos_.openChannel(channel, name, isWrite);
+}
+
+IecReadResult Drive1581::dosReadNextByte(uint8_t channel, uint8_t& outByte, bool& outEoi) {
+    return d64Mode_ ? dos1541_.readNextByte(channel, outByte, outEoi)
+                    : dos_.readNextByte(channel, outByte, outEoi);
+}
+
+bool Drive1581::dosWriteNextByte(uint8_t channel, uint8_t byte) {
+    return d64Mode_ ? dos1541_.writeNextByte(channel, byte)
+                    : dos_.writeNextByte(channel, byte);
+}
+
+bool Drive1581::dosExecuteCommand(const char* command) {
+    return d64Mode_ ? dos1541_.executeDosCommand(command)
+                    : dos_.executeDosCommand(command);
+}
+
+void Drive1581::dosOnSectorReadComplete(uint8_t track, uint8_t sector,
+                                        const uint8_t* data) {
+    if (d64Mode_) dos1541_.onSectorReadComplete(track, sector, data);
+    else dos_.onSectorReadComplete(track, sector, data);
+}
+
+void Drive1581::dosOnStorageError(bool writeOperation) {
+    if (d64Mode_) dos1541_.onStorageError(writeOperation);
+    else dos_.onStorageError(writeOperation);
+}
+
+uint8_t Drive1581::dosLastErrorCode() const {
+    return d64Mode_ ? dos1541_.getLastErrorCode() : dos_.getLastErrorCode();
+}
+
+const char* Drive1581::dosStatusString() {
+    return d64Mode_ ? dos1541_.getStatusString() : dos_.getStatusString();
 }
 
 /// Because IecBus::poll() handles the real-time IEC wire protocol, 
@@ -85,11 +156,11 @@ void Drive1581::poll() {
     // Closing a read before EOI must cancel its DOS state or later opens stay blocked.
     for (uint8_t ch = 0; ch < 15; ++ch) {
         uint16_t channelMask = static_cast<uint16_t>(1U << ch);
-        if ((pendingCloseMask_ & channelMask) && dos_.isReadActiveOnChannel(ch)) {
+        if ((pendingCloseMask_ & channelMask) && dosReadActiveOnChannel(ch)) {
             pendingCloseMask_ &= ~channelMask;
             deferredSectorRead_ = false;
             cancelledReadAwaitingNfs_ = !nfsClient_.isReady();
-            dos_.closeChannel(ch);
+            dosCloseChannel(ch);
             return;
         }
     }
@@ -126,13 +197,13 @@ void Drive1581::poll() {
     }
 
     // 3. Process queued channel opens & closes when CbmDos1581 is ready
-    if (!dos_.isBusy()) {
+    if (!dosBusy()) {
         // Process pending closes first so SAVE flushes BAM/directory before any new OPEN
         if (pendingCloseMask_ != 0) {
             for (uint8_t ch = 0; ch < 15; ++ch) {
                 if (pendingCloseMask_ & (1U << ch)) {
                     pendingCloseMask_ &= ~(1U << ch);
-                    dos_.closeChannel(ch);
+                    dosCloseChannel(ch);
                     return; // One state-machine operation per poll tick
                 }
             }
@@ -147,7 +218,7 @@ void Drive1581::poll() {
 
                     // Channel 1 is SAVE by convention; also check ",W" / ",P,W" / ",S,W" modifiers
                     bool isWrite = (ch == 1) || (strstr(iecCh.nameOrCmd, ",W") != nullptr);
-                    dos_.openChannel(ch, iecCh.nameOrCmd, isWrite);
+                    dosOpenChannel(ch, iecCh.nameOrCmd, isWrite);
                     return;
                 }
             }
@@ -157,8 +228,20 @@ void Drive1581::poll() {
 
 
 bool Drive1581::requestSectorRead(uint8_t track, uint8_t sector) {
-    if (track < 1 || track > 80 || sector >= 40) {
-        return false;
+    uint32_t sectorIndex = 0;
+    if (d64Mode_) {
+        if (track < 1 || track > d64TrackCount_ || sector >= d64SectorsOnTrack(track)) {
+            return false;
+        }
+        for (uint8_t currentTrack = 1; currentTrack < track; ++currentTrack) {
+            sectorIndex += d64SectorsOnTrack(currentTrack);
+        }
+        sectorIndex += sector;
+    } else {
+        if (track < 1 || track > 80 || sector >= 40) {
+            return false;
+        }
+        sectorIndex = static_cast<uint32_t>(track - 1) * 40U + sector;
     }
 
     activeTrack_  = track;
@@ -172,7 +255,7 @@ bool Drive1581::requestSectorRead(uint8_t track, uint8_t sector) {
         return true;
     }
 
-    uint32_t offset = (static_cast<uint32_t>(track - 1) * 40U + sector) * 256U;
+    uint32_t offset = sectorIndex * 256U;
     if (!nfsClient_.readAsync(offset, 256, sectorBuf_)) {
         deferredSectorRead_ = true;
         return true;
@@ -183,6 +266,9 @@ bool Drive1581::requestSectorRead(uint8_t track, uint8_t sector) {
 }
 
 bool Drive1581::requestSectorWrite(uint8_t track, uint8_t sector, const uint8_t* data) {
+    if (d64Mode_) {
+        return false;
+    }
     if (track < 1 || track > 80 || sector >= 40 || data == nullptr) {
         return false;
     }
@@ -285,11 +371,22 @@ void Drive1581::handleReactorEvent(const ReactorEvent& ev) {
         case EventType::NFS_MOUNTED:
             debugLogPrintf("[NFS] Mounted! arg1=%u", ev.arg1);
             if (ev.arg1 == 1) {
-                // Image handle resolved (initial boot OR after CD:/MOUNT:) ->
-                // Always reload Track 40 header & BAM for the newly selected .D81 image
                 pendingOpenMask_  = 0;
                 pendingCloseMask_ = 0;
-                if (dos_.beginMountSystemTrack()) {
+                d64Mode_ = hasD64Extension(cfg_.imageName);
+                bool mountStarted = false;
+                if (d64Mode_) {
+                    uint64_t imageSize = nfsClient_.getImageSize();
+                    d64TrackCount_ = imageSize >= 196608U ? 40 : 35;
+                    dos1541_.setTrackCount(d64TrackCount_);
+                    debugLogPrintf("[1541] Mounting D64 geometry tracks=%u size=%lu",
+                                   static_cast<unsigned>(d64TrackCount_),
+                                   static_cast<unsigned long>(imageSize));
+                    mountStarted = dos1541_.beginMount();
+                } else {
+                    mountStarted = dos_.beginMountSystemTrack();
+                }
+                if (mountStarted) {
                     setStatus(0, "IMAGE MOUNTING");
                 } else {
                     setStatus(74, "DRIVE NOT READY");
@@ -324,8 +421,8 @@ void Drive1581::handleReactorEvent(const ReactorEvent& ev) {
                 burstSectorInFlight_ = false;
                 burstSectorReady_    = true;
             } else {
-                dos_.onSectorReadComplete(activeTrack_, activeSector_, sectorBuf_);
-                if (dos_.isSystemMounted()) {
+                dosOnSectorReadComplete(activeTrack_, activeSector_, sectorBuf_);
+                if (dosSystemMounted()) {
                     setStatus(0, "IMAGE MOUNTED");
                     if (nfsCommandAwaitingResult_) {
                         nfsCommandAwaitingResult_ = false;
@@ -356,7 +453,7 @@ void Drive1581::handleReactorEvent(const ReactorEvent& ev) {
                                    static_cast<unsigned>(writtenTrack),
                                    static_cast<unsigned>(writtenSector));
                 }
-                if (provState_ == ImageProvisionState::FORMATTING_1581 && !dos_.isBusy()) {
+                if (provState_ == ImageProvisionState::FORMATTING_1581 && !dosBusy()) {
                     provState_ = ImageProvisionState::IDLE;
                     saveConfig();
                     setStatus(0, "D81 CREATED");
@@ -390,7 +487,7 @@ void Drive1581::handleReactorEvent(const ReactorEvent& ev) {
                     // Latch 1581 burst error code (0x04 = Read Error, 0x05 = Write Error)
                     burstLastError_ = writeOperation ? 0x05 : 0x04;
                 } else {
-                    dos_.onStorageError(writeOperation);
+                    dosOnStorageError(writeOperation);
                 }
 
                 provState_ = ImageProvisionState::IDLE;
@@ -497,7 +594,7 @@ bool Drive1581::onIecWriteByte(uint8_t channel, uint8_t byte, bool eoi) {
     }
 
     // Channels 0..14: Forward byte to CbmDos1581::writeNextByte()
-    bool ok = dos_.writeNextByte(channel, byte);
+    bool ok = dosWriteNextByte(channel, byte);
 
     // If EOI arrived on SAVE / sequential write, queue channel close to flush final sector & BAM
     if (eoi) {
@@ -556,8 +653,8 @@ IecReadResult Drive1581::onIecReadByte(uint8_t channel, uint8_t& outByte, bool& 
     // 1. Channel 15: Stream DOS status string (from Drive1581 or CbmDos1581)
     if (channel == 15) {
         // If CbmDos1581 has a latched DOS error/status, sync it into statusStr_
-        if (statusPos_ == 0 && dos_.getLastErrorCode() != 0) {
-            const char* dosMsg = dos_.getStatusString();
+        if (statusPos_ == 0 && dosLastErrorCode() != 0) {
+            const char* dosMsg = dosStatusString();
             snprintf(statusStr_, sizeof(statusStr_), "%s\r", dosMsg);
         }
 
@@ -602,7 +699,7 @@ IecReadResult Drive1581::onIecReadByte(uint8_t channel, uint8_t& outByte, bool& 
     }
 
     // 4. Delegate directly to CbmDos1581::readNextByte()
-    return dos_.readNextByte(channel, outByte, outEoi);
+    return dosReadNextByte(channel, outByte, outEoi);
 }
 
 void Drive1581::parseChannel15Command(const char* rawCmd, size_t len) {
@@ -711,8 +808,8 @@ void Drive1581::parseChannel15Command(const char* rawCmd, size_t len) {
     }
 
     // 6. Standard CBM DOS commands (S0:, R0:, N0:, V0:, I0)
-    dos_.executeDosCommand(cmd);
-    snprintf(statusStr_, sizeof(statusStr_), "%s\r", dos_.getStatusString());
+    dosExecuteCommand(cmd);
+    snprintf(statusStr_, sizeof(statusStr_), "%s\r", dosStatusString());
     statusPos_ = 0;
 }
 
@@ -884,13 +981,13 @@ void Drive1581::buildExportDirectoryBasic() {
 
 bool Drive1581::onBurstPrepareRead(uint8_t track, uint8_t sector, uint8_t count) {
     // Validate 1581 geometry (Tracks 1..80, Sectors 0..39)
-    if (!dos_.isSystemMounted() || track < 1 || track > 80 || sector >= 40) {
+    if (d64Mode_ || !dos_.isSystemMounted() || track < 1 || track > 80 || sector >= 40) {
         burstTrack_          = track;
         burstSector_         = sector;
         burstRemaining_      = 0;
         burstSectorInFlight_ = false;
         burstSectorReady_    = false;
-        burstLastError_      = !dos_.isSystemMounted() ? 0x0F : 0x02; // 0x0F = Not Ready, 0x02 = Illegal T/S
+        burstLastError_      = (d64Mode_ || !dos_.isSystemMounted()) ? 0x0F : 0x02;
         return true; // Return true so IecBus enters BURST_READ_SECTOR and sends the error status byte
     }
 
@@ -962,7 +1059,7 @@ const uint8_t* Drive1581::onBurstFetchNextSector(uint8_t& outStatus) {
 
 bool Drive1581::onBurstCommitSector(uint8_t track, uint8_t sector, const uint8_t* data, uint8_t& outStatus) {
     // 1. Validate drive mount state and 1581 track/sector bounds before issuing NFS write
-    if (!dos_.isSystemMounted()) {
+    if (d64Mode_ || !dos_.isSystemMounted()) {
         outStatus = 0x0F; // Drive not ready
         return true;      // Done immediately so IecBus sends error status byte
     }

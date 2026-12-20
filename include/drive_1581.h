@@ -5,6 +5,7 @@
 #include "iec_bus.h"
 #include "nfs_client.h"
 #include "cbm_dos_1581.h"
+#include "cbm_dos_1541.h"
 
 struct DriveConfig {
     char wifiSsid[33]    = {0};
@@ -52,7 +53,7 @@ class Drive1581 : public IecDeviceDelegate, public ISectorStorage {
     void onIecClose(uint8_t channel) override;
     bool onIecWriteByte(uint8_t channel, uint8_t byte, bool eoi) override;
     IecReadResult onIecReadByte(uint8_t channel, uint8_t& outByte, bool& outEoi) override;
-    bool isDeviceBusy() const override { return dos_.isBusy(); }
+    bool isDeviceBusy() const override { return dosBusy(); }
 
     // 1581 Burst Mode Delegate Overrides
     bool onBurstPrepareRead(uint8_t track, uint8_t sector, uint8_t count) override;
@@ -66,7 +67,10 @@ private:
     IecBus& iecBus_;
     NfsClient& nfsClient_;
     CbmDos1581 dos_;
+    CbmDos1541 dos1541_;
     DriveConfig cfg_;
+    bool d64Mode_ = false;
+    uint8_t d64TrackCount_ = 35;
 
     // Async deferred masks for dos_.openChannel() / dos_.closeChannel()
     uint16_t pendingOpenMask_ = 0; 
@@ -125,4 +129,16 @@ private:
     void advanceNewD81Provisioning();
     void buildExportDirectoryBasic();
     void setStatus(uint8_t code, const char* msg, uint8_t track = 0, uint8_t sector = 0);
+    bool dosBusy() const;
+    bool dosSystemMounted() const;
+    bool dosReadActiveOnChannel(uint8_t channel) const;
+    void dosCloseChannel(uint8_t channel);
+    bool dosOpenChannel(uint8_t channel, const char* name, bool isWrite);
+    IecReadResult dosReadNextByte(uint8_t channel, uint8_t& outByte, bool& outEoi);
+    bool dosWriteNextByte(uint8_t channel, uint8_t byte);
+    bool dosExecuteCommand(const char* command);
+    void dosOnSectorReadComplete(uint8_t track, uint8_t sector, const uint8_t* data);
+    void dosOnStorageError(bool writeOperation);
+    uint8_t dosLastErrorCode() const;
+    const char* dosStatusString();
 };

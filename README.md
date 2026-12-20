@@ -8,7 +8,9 @@ A scaffolded PlatformIO + Arduino project implementing a **two-tier Reactor kern
 - `include/config.h` — Hardware GPIO pin mappings (including IEC `SRQ` for Burst Mode) and buffer constants.
 - `include/reactor.h` & `src/reactor.cpp` — Tier 1 Non-blocking Reactor event loop and fixed-size ring queue.
 - `include/iec_bus.h` & `src/iec_bus.cpp` — IEC protocol state machine, `ATN` ISR, and Tier 2 cycle-accurate Burst Mode (`SRQ`/`DATA`) critical section.
-- `include/drive_1581.h` & `src/drive_1581.cpp` — Commodore 1581 disk geometry (80 tracks, 40 logical sectors/track, 800 KB D81 mapping), sector cache, and C64 BASIC channel 15 command parser.
+- `include/drive_1581.h` & `src/drive_1581.cpp` — D81/D64 image selection, sector mapping, sector cache, and C64 BASIC channel 15 command parser.
+- `include/cbm_dos_1581.h` & `src/cbm_dos_1581.cpp` — D81 DOS operations.
+- `include/cbm_dos_1541.h` & `src/cbm_dos_1541.cpp` — Read-only 1541 DOS support for D64 directory listings and PRG loads.
 - `include/nfs_client.h` & `src/nfs_client.cpp` — Asynchronous SunRPC / NFS client state machine hooked into `ESPAsyncUDP` / `ESPAsyncTCP`.
 - `src/main.cpp` — Hardware initialization, LittleFS config loading, and Reactor bootstrap.
 
@@ -49,7 +51,7 @@ The NFS command attempts to mount the configured image. The C64 waits for the
 mount and D81 initialization to finish or fail. An NFS status of 13 means the
 server denied access; check the server's export and file permissions.
 
-### Browse and mount D81 images
+### Browse and mount disk images
 
 List the directory of the currently mounted D81:
 
@@ -83,9 +85,17 @@ OPEN 15,8,15,"CD:GAMES2.D81":CLOSE 15
 OPEN 15,8,15,"MOUNT:GAMES2.D81":CLOSE 15
 ```
 
-After selecting an image, use `LOAD "$",8` to list its directory. Image
-selection begins asynchronously; check the drive status if the image is not
-ready.
+Select a D81 or D64 image directly from the NFS export:
+
+```basic
+OPEN 15,8,15,"CD:GAME.D64":CLOSE 15
+```
+
+After selecting an image, use `LOAD "$",8` to list its directory. For a D64,
+`LOAD "*",8,1` loads the first PRG file. D64 support is read-only and currently
+covers standard 35- and 40-track images; writing, formatting, and 1581 burst
+operations are not available for D64 images. Image selection begins
+asynchronously; check the drive status if the image is not ready.
 
 ### Create and format an image
 
