@@ -118,8 +118,8 @@ void Drive1581::poll() {
 
     // Inside Drive1581::poll():
     if (deferredDirRead_) {
-        if (nfsClient_.isReady() && nfsClient_.readDirAsync(0)) {
-            deferredDirRead_ = false; // Request is now in flight; wait for EventType::NFS_DIR_LISTED
+        if (nfsClient_.isReady()) {
+            nfsClient_.readDirAsync(0);
         }
         return;
     }
