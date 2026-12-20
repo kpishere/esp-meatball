@@ -287,20 +287,20 @@ private:
 
     
     // Open-Collector Line Helpers (static + IRAM-safe via direct registers)
-    static inline void pullClkLow()    { GPOC = (1 << PIN_IEC_CLK);  GPES = (1 << PIN_IEC_CLK); }
-    static inline void releaseClk()    { GPEC = (1 << PIN_IEC_CLK); }
-    static inline bool readClk()       { return (GPI & (1 << PIN_IEC_CLK)) != 0; }
+    static inline void IRAM_ATTR pullClkLow()    { GPOC = (1 << PIN_IEC_CLK);  GPES = (1 << PIN_IEC_CLK); }
+    static inline void IRAM_ATTR releaseClk()    { GPEC = (1 << PIN_IEC_CLK); }
+    static inline bool IRAM_ATTR readClk()       { return (GPI & (1 << PIN_IEC_CLK)) != 0; }
 
-    static inline void pullDataLow()   { GPOC = (1 << PIN_IEC_DATA); GPES = (1 << PIN_IEC_DATA); }
-    static inline void releaseData()   { GPEC = (1 << PIN_IEC_DATA); }
-    static inline bool readData()      { return (GPI & (1 << PIN_IEC_DATA)) != 0; }
+    static inline void IRAM_ATTR pullDataLow()   { GPOC = (1 << PIN_IEC_DATA); GPES = (1 << PIN_IEC_DATA); }
+    static inline void IRAM_ATTR releaseData()   { GPEC = (1 << PIN_IEC_DATA); }
+    static inline bool IRAM_ATTR readData()      { return (GPI & (1 << PIN_IEC_DATA)) != 0; }
 
-    static inline void pullSrqLow()    { GPOC = (1 << PIN_IEC_SRQ);  GPES = (1 << PIN_IEC_SRQ); }
-    static inline void releaseSrq()    { GPEC = (1 << PIN_IEC_SRQ); }
-    static inline bool readSrq()       { return (GPI & (1 << PIN_IEC_SRQ)) != 0; }
+    static inline void IRAM_ATTR pullSrqLow()    { GPOC = (1 << PIN_IEC_SRQ);  GPES = (1 << PIN_IEC_SRQ); }
+    static inline void IRAM_ATTR releaseSrq()    { GPEC = (1 << PIN_IEC_SRQ); }
+    static inline bool IRAM_ATTR readSrq()       { return (GPI & (1 << PIN_IEC_SRQ)) != 0; }
 
-    static inline bool readAtn()       { return (GPI & (1 << PIN_IEC_ATN)) != 0; }
-    static inline bool isBusClear()    { return (GPIP(PIN_IEC_ATN)  != 0) 
+    static inline bool IRAM_ATTR readAtn()       { return (GPI & (1 << PIN_IEC_ATN)) != 0; }
+    static inline bool IRAM_ATTR isBusClear()    { return (GPIP(PIN_IEC_ATN)  != 0)
                                             &&  (GPIP(PIN_IEC_CLK)  != 0)
                                             &&  (GPIP(PIN_IEC_DATA) != 0);}
 
