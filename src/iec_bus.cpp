@@ -872,7 +872,11 @@ void IecBus::decodeAtnCommand() {
         // OPEN (0xF0..0xFF)
         _atnSubCmd = IecAtnCommand::OPEN_BASE;
         _currentChannel = cmd & 0x0F;
-        _channels[_currentChannel].reset();
+        if (_currentChannel < 15 && _channels[_currentChannel].isOpen) {
+            closeChannel(_currentChannel);
+        } else {
+            _channels[_currentChannel].reset();
+        }
     } else if ((cmd & IecAtnCommand::OPEN_BASE) == IecAtnCommand::CLOSE_BASE && (_isListener || _isTalker)) {
         // CLOSE (0xE0..0xEF)
         _atnSubCmd = IecAtnCommand::CLOSE_BASE;
