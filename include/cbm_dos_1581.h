@@ -112,6 +112,8 @@ public:
                _state == DosOpState::SAVE_READ_DIR ||
                _state == DosOpState::SAVE_FLUSH_BAM1 ||
                _state == DosOpState::SAVE_FLUSH_BAM2 ||
+               _state == DosOpState::SCRATCH_SCAN_DIR ||
+               _state == DosOpState::SCRATCH_FREE_CHAIN ||
                _state == DosOpState::SCRATCH_WRITE_DIR ||
                _state == DosOpState::RENAME_WRITE_DIR ||
                _state == DosOpState::DIR_READ_SECTOR ||

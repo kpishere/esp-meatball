@@ -519,6 +519,7 @@ bool CbmDos1581::executeDosCommand(const char *cmd)
         }
         strncpy(_targetPattern, p + 1, 16);
         _targetPattern[16] = '\0';
+        debugLogPrintf("[DOS SCRATCH] pattern='%s'", _targetPattern);
         _scratchedCount = 0;
         _dirModified = false;
         _scratchSlot = 0;
@@ -1158,6 +1159,9 @@ void CbmDos1581::continueScratchScan()
 
         uint8_t chainT = entry[3];
         uint8_t chainS = entry[4];
+        debugLogPrintf("[DOS SCRATCH] match '%s' chain=%u/%u",
+                       candidate, static_cast<unsigned>(chainT),
+                       static_cast<unsigned>(chainS));
         entry[2] = 0x00;
         _scratchedCount++;
         _dirModified = true;
@@ -1186,6 +1190,8 @@ void CbmDos1581::continueScratchScan()
     else
     {
         setError(1, _scratchedCount, 0);
+        debugLogPrintf("[DOS SCRATCH] complete, files scratched=%u",
+                       static_cast<unsigned>(_scratchedCount));
         flushDirtyBamOrIdle();
     }
 }
