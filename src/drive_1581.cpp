@@ -346,7 +346,14 @@ void Drive1581::handleReactorEvent(const ReactorEvent& ev) {
                 burstSectorInFlight_ = false;
                 burstSectorReady_    = true;
             } else {
+                uint8_t writtenTrack = activeTrack_;
+                uint8_t writtenSector = activeSector_;
                 dos_.onSectorWriteComplete(activeTrack_, activeSector_);
+                if (provState_ == ImageProvisionState::FORMATTING_1581) {
+                    debugLogPrintf("[NFS] D81 format sector T=%u S=%u written",
+                                   static_cast<unsigned>(writtenTrack),
+                                   static_cast<unsigned>(writtenSector));
+                }
                 if (provState_ == ImageProvisionState::FORMATTING_1581 && !dos_.isBusy()) {
                     provState_ = ImageProvisionState::IDLE;
                     saveConfig();
@@ -759,10 +766,21 @@ void Drive1581::advanceNewD81Provisioning() {
 
     // All 800 KB allocated on NFS server -> format with CBM DOS 1581 filesystem
     provState_ = ImageProvisionState::FORMATTING_1581;
+    debugLogPrintln(F("[NFS] D81 zero-fill complete; formatting"));
     char fmtCmd[40];
     snprintf(fmtCmd, sizeof(fmtCmd), "N0:%s,%s", provDiskName_, provDiskId_);
 
-    dos_.executeDosCommand(fmtCmd);
+    if (!dos_.executeDosCommand(fmtCmd)) {
+        provState_ = ImageProvisionState::IDLE;
+        snprintf(statusStr_, sizeof(statusStr_), "%s\r", dos_.getStatusString());
+        statusPos_ = 0;
+        debugLogPrintf("[DOS] D81 format start failed: %s", dos_.getStatusString());
+        if (nfsCommandAwaitingResult_) {
+            nfsCommandAwaitingResult_ = false;
+            iecBus_.releaseHostForCommand();
+        }
+        return;
+    }
     snprintf(statusStr_, sizeof(statusStr_), "%s\r", dos_.getStatusString());
     statusPos_ = 0;
 }

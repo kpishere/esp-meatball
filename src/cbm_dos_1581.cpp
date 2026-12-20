@@ -435,7 +435,6 @@ bool CbmDos1581::executeDosCommand(const char *cmd)
         _eofReached = false;
         memset(_parsedName.name, 0, sizeof(_parsedName.name));
 
-        p++;
         const char *comma = strchr(p, ',');
         memset(_formatDiskName, 0, sizeof(_formatDiskName));
         if (comma)
