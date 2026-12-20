@@ -21,7 +21,8 @@ class ReactorEventLogger {
     public:
         void onEvent(const ReactorEvent& event) {
             // Optional: skip high-frequency byte logs so Serial TX doesn't stall IEC timing
-            if (event.type == EventType::IEC_BYTE_RECEIVED) {
+            if (event.type == EventType::IEC_BYTE_RECEIVED ||
+                event.type == EventType::NFS_SECTOR_WRITTEN) {
                 return;
             }
     

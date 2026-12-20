@@ -8,6 +8,7 @@
 namespace {
     constexpr const char* CONFIG_PATH = "/drive1581.cfg";
     constexpr uint32_t D81_TOTAL_BYTES = 819200UL; // 80 tracks * 40 sectors * 256 bytes
+    constexpr uint32_t D81_TRACK_BYTES = 40U * 256U;
 
     void appendU16LE(uint8_t* buf, size_t& pos, uint16_t val) {
         buf[pos++] = val & 0xFF;
@@ -335,6 +336,10 @@ void Drive1581::handleReactorEvent(const ReactorEvent& ev) {
         case EventType::NFS_SECTOR_WRITTEN:
             if (provState_ == ImageProvisionState::WRITING_ZERO_BLOCKS) {
                 provOffset_ += sizeof(zeroChunk_);
+                if ((provOffset_ % D81_TRACK_BYTES) == 0) {
+                    debugLogPrintf("[NFS] D81 zero-fill track %lu/80",
+                                   static_cast<unsigned long>(provOffset_ / D81_TRACK_BYTES));
+                }
                 advanceNewD81Provisioning();
             } else if (burstSectorInFlight_) {
                 // 256-byte burst sector commit completed cleanly
