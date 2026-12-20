@@ -154,6 +154,7 @@ private:
     char _formatDiskId[3];
     uint16_t _scratchedCount;
     bool _dirModified;
+    uint8_t _scratchSlot;
 
     uint8_t _errCode;
     uint8_t _errTrack;
@@ -167,6 +168,7 @@ private:
     bool _dirSectorInFlight = false;
 
     void flushSaveStaging();
+    void continueScratchScan();
     
     void setError(uint8_t code, uint8_t track = 0, uint8_t sector = 0);
     void parseFilename(const char* raw, CbmParsedFilename& out);

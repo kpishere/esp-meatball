@@ -31,6 +31,7 @@ CbmDos1581::CbmDos1581()
       _eofReached(false),
       _scratchedCount(0),
       _dirModified(false),
+      _scratchSlot(0),
       _errCode(73),
       _errTrack(0),
       _errSector(0)
@@ -218,7 +219,9 @@ bool CbmDos1581::matchWildcard(const char *pattern, const char *candidate)
     {
         if (*pattern == '*')
             return true;
-        if (*pattern != '?' && *pattern != *candidate)
+        if (*pattern != '?' &&
+            toupper(static_cast<unsigned char>(*pattern)) !=
+                toupper(static_cast<unsigned char>(*candidate)))
             return false;
         pattern++;
         candidate++;
@@ -518,6 +521,7 @@ bool CbmDos1581::executeDosCommand(const char *cmd)
         _targetPattern[16] = '\0';
         _scratchedCount = 0;
         _dirModified = false;
+        _scratchSlot = 0;
         _curTrack = 40;
         _curSector = 3;
         _state = DosOpState::SCRATCH_SCAN_DIR;
@@ -988,48 +992,8 @@ void CbmDos1581::onSectorReadComplete(uint8_t track, uint8_t sector, const uint8
             memcpy(_workBuf, data, 256);
             _nextTrack = _workBuf[0];
             _nextSector = _workBuf[1];
-
-            for (uint8_t slot = 0; slot < 8; ++slot)
-            {
-                uint8_t *entry = &_workBuf[slot * 32];
-                if ((entry[2] & 0x07) != 0)
-                {
-                    char candidate[17];
-                    extractPetsciiName(&entry[5], candidate);
-                    if (matchWildcard(_targetPattern, candidate))
-                    {
-                        uint8_t chainT = entry[3];
-                        uint8_t chainS = entry[4];
-                        entry[2] = 0x00; // Mark slot scratched/deleted
-                        _scratchedCount++;
-                        _dirModified = true;
-                        if (chainT >= 1 && chainT <= 80 && chainS < 40)
-                        {
-                            _state = DosOpState::SCRATCH_FREE_CHAIN;
-                            _storage->requestSectorRead(chainT, chainS);
-                            return;
-                        }
-                    }
-                }
-            }
-
-            if (_dirModified)
-            {
-                _dirModified = false;
-                _state = DosOpState::SCRATCH_WRITE_DIR;
-                _storage->requestSectorWrite(_curTrack, _curSector, _workBuf);
-            }
-            else if (_nextTrack != 0)
-            {
-                _curTrack = _nextTrack;
-                _curSector = _nextSector;
-                _storage->requestSectorRead(_curTrack, _curSector);
-            }
-            else
-            {
-                setError(1, _scratchedCount, 0);
-                flushDirtyBamOrIdle();
-            }
+            _scratchSlot = 0;
+            continueScratchScan();
             break;
         }
 
@@ -1044,9 +1008,7 @@ void CbmDos1581::onSectorReadComplete(uint8_t track, uint8_t sector, const uint8
             }
             else
             {
-                // Re-read current directory sector to continue scanning remaining slots
-                _state = DosOpState::SCRATCH_SCAN_DIR;
-                _storage->requestSectorRead(_curTrack, _curSector);
+                continueScratchScan();
             }
             break;
         }
@@ -1174,6 +1136,57 @@ void CbmDos1581::flushSaveStaging()
     {
         _saveClosePending = false;
         closeChannel(1);
+    }
+}
+
+void CbmDos1581::continueScratchScan()
+{
+    while (_scratchSlot < 8)
+    {
+        uint8_t *entry = &_workBuf[_scratchSlot++ * 32];
+        if ((entry[2] & 0x07) == 0)
+        {
+            continue;
+        }
+
+        char candidate[17];
+        extractPetsciiName(&entry[5], candidate);
+        if (!matchWildcard(_targetPattern, candidate))
+        {
+            continue;
+        }
+
+        uint8_t chainT = entry[3];
+        uint8_t chainS = entry[4];
+        entry[2] = 0x00;
+        _scratchedCount++;
+        _dirModified = true;
+
+        if (chainT >= 1 && chainT <= 80 && chainS < 40)
+        {
+            _state = DosOpState::SCRATCH_FREE_CHAIN;
+            _storage->requestSectorRead(chainT, chainS);
+            return;
+        }
+    }
+
+    if (_dirModified)
+    {
+        _dirModified = false;
+        _state = DosOpState::SCRATCH_WRITE_DIR;
+        _storage->requestSectorWrite(_curTrack, _curSector, _workBuf);
+    }
+    else if (_nextTrack != 0)
+    {
+        _curTrack = _nextTrack;
+        _curSector = _nextSector;
+        _state = DosOpState::SCRATCH_SCAN_DIR;
+        _storage->requestSectorRead(_curTrack, _curSector);
+    }
+    else
+    {
+        setError(1, _scratchedCount, 0);
+        flushDirtyBamOrIdle();
     }
 }
 
