@@ -117,6 +117,7 @@ public:
                _state == DosOpState::SCRATCH_FREE_CHAIN ||
                _state == DosOpState::SCRATCH_WRITE_DIR ||
                _state == DosOpState::SCRATCH_VERIFY_DIR ||
+               _state == DosOpState::RENAME_SCAN_DIR ||
                _state == DosOpState::RENAME_WRITE_DIR ||
                _state == DosOpState::DIR_READ_SECTOR ||
                _state == DosOpState::LOAD_FIND_DIR ||

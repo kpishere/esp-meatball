@@ -548,6 +548,8 @@ bool CbmDos1581::executeDosCommand(const char *cmd)
 
         strncpy(_targetPattern, eq + 1, 16);
         _targetPattern[16] = '\0';
+        debugLogPrintf("[DOS RENAME] new='%s' old='%s'",
+                       _renameNewName, _targetPattern);
 
         _curTrack = 40;
         _curSector = 3;
@@ -1078,8 +1080,10 @@ void CbmDos1581::onSectorReadComplete(uint8_t track, uint8_t sector, const uint8
                 {
                     char candidate[17];
                     extractPetsciiName(&entry[5], candidate);
-                    if (strcmp(_targetPattern, candidate) == 0)
+                    if (strcasecmp(_targetPattern, candidate) == 0)
                     {
+                        debugLogPrintf("[DOS RENAME] match '%s' -> '%s'",
+                                       candidate, _renameNewName);
                         writePetsciiName(_renameNewName, &entry[5]);
                         _state = DosOpState::RENAME_WRITE_DIR;
                         _storage->requestSectorWrite(_curTrack, _curSector, _workBuf);
@@ -1096,6 +1100,7 @@ void CbmDos1581::onSectorReadComplete(uint8_t track, uint8_t sector, const uint8
             }
             else
             {
+                debugLogPrintf("[DOS RENAME] not found '%s'", _targetPattern);
                 setError(62);
             }
             break;
@@ -1307,6 +1312,7 @@ void CbmDos1581::onSectorWriteComplete(uint8_t track, uint8_t sector)
             break;
 
         case DosOpState::RENAME_WRITE_DIR:
+            debugLogPrintln(F("[DOS RENAME] directory write complete"));
             setError(0);
             _state = DosOpState::IDLE;
             break;
