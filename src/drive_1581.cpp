@@ -191,10 +191,12 @@ bool Drive1581::requestSectorWrite(uint8_t track, uint8_t sector, const uint8_t*
     activeSector_ = sector;
     memcpy(sectorBuf_, data, 256);
 
-    // Defer UDP write packet only while ATN command reception is actively clocking
-    // or while NfsClient already has an RPC in flight.
+    // Defer while ATN is actively clocking unless an accepted NFS command is
+    // already holding the host, or while NfsClient has another RPC in flight.
     // (During BURST_WRITE_SECTOR or post-SAVE BAM/dir flush, UDP I/O is safe.)
-    if (iecBus_.getState() == IecProtocolState::ATN_ACTIVE_RECV || !nfsClient_.isReady()) {
+    if ((iecBus_.getState() == IecProtocolState::ATN_ACTIVE_RECV &&
+         !nfsCommandAwaitingResult_) ||
+        !nfsClient_.isReady()) {
         deferredSectorWrite_ = true;
         return true;
     }
