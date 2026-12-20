@@ -29,6 +29,7 @@ constexpr uint32_t NFSPROC3_READ    = 6;
 constexpr uint32_t NFSPROC3_WRITE   = 7;
 constexpr uint32_t NFSPROC3_CREATE  = 8;
 constexpr uint32_t NFSPROC3_READDIR = 16;
+constexpr uint32_t D81_DIR_SECTOR_OFFSET = ((40U - 1U) * 40U + 3U) * 256U;
 
 constexpr uint32_t NFS3_OK          = 0;
 constexpr uint32_t FILE_SYNC        = 2;
@@ -459,7 +460,15 @@ void NfsClient::sendWriteRequest() {
     w.putU32(activeLength_);
     w.putU32(FILE_SYNC);
     w.putOpaque(activeWriteBuf_, activeLength_);
-    if (w.ok()) transmitPacket(nfsPort_, pkt, w.size());
+    if (w.ok()) {
+        if (activeOffset_ == D81_DIR_SECTOR_OFFSET && activeLength_ > 130) {
+            debugLogPrintf("[NFS WRITE] dir offset=%lu len=%lu byte130=%02X",
+                           static_cast<unsigned long>(activeOffset_),
+                           static_cast<unsigned long>(activeLength_),
+                           static_cast<unsigned>(activeWriteBuf_[130]));
+        }
+        transmitPacket(nfsPort_, pkt, w.size());
+    }
 }
 
 void NfsClient::processIncomingPacket(const uint8_t* data, size_t len) {
@@ -722,12 +731,18 @@ void NfsClient::handleWriteReply(const uint8_t* payload, size_t len) {
     }
 
     uint32_t writtenCount = r.getU32();
-    r.getU32(); // committed (FILE_SYNC)
+    uint32_t committed = r.getU32();
     r.skip(8);  // writeverf3 (8 bytes)
 
     if (!r.ok() || writtenCount < activeLength_) {
         retryIoOrFail(33);
         return;
+    }
+
+    if (activeOffset_ == D81_DIR_SECTOR_OFFSET) {
+        debugLogPrintf("[NFS WRITE] dir reply count=%lu committed=%lu",
+                       static_cast<unsigned long>(writtenCount),
+                       static_cast<unsigned long>(committed));
     }
 
     state_ = NfsState::READY;
