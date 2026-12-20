@@ -76,8 +76,9 @@ private:
     char statusStr_[96] = "73,CBM DOS V10 1581 NFS,00,00\r";
     size_t statusPos_ = 0;
 
-    // Export directory browsing mode (OPEN 1,8,0,"$:*.D81" or LIST:)
+    // Export listing is active for this channel, or requested by LIST: for the next "$" open.
     bool browseExportMode_ = false;
+    bool browseExportPending_ = false;
     uint8_t browseBasicBuf_[1024] = {0};
     size_t browseBasicLen_ = 0;
     size_t browseBasicPos_ = 0;

@@ -375,6 +375,7 @@ void Drive1581::handleReactorEvent(const ReactorEvent& ev) {
 
             if (static_cast<NfsIoOperation>(ev.arg1) == NfsIoOperation::DIRECTORY_READ) {
                 browseExportMode_ = false;
+                browseExportPending_ = false;
                 browseBasicLen_   = 0;
                 browseBasicPos_   = 0;
                 setStatus(74, "NFS DIRECTORY READ FAILED", 0,
@@ -435,12 +436,16 @@ void Drive1581::onIecOpen(uint8_t channel) {
         return;
     }
 
-    // Case 2: Export Directory Browsing Mode (LOAD "$:*.D81",8 or LOAD "$",8 after LIST:)
-    if (channel == 0 && (browseExportMode_ || strncasecmp(ch.nameOrCmd, "$:*.D81", 7) == 0)) {
+    bool explicitExportRequest = strncasecmp(ch.nameOrCmd, "$:*.D81", 7) == 0;
+    bool pendingExportRequest = browseExportPending_ && strcmp(ch.nameOrCmd, "$") == 0;
+    if (channel == 0 && (explicitExportRequest || pendingExportRequest)) {
         browseExportMode_ = true;
-        browseBasicLen_   = 0;
-        browseBasicPos_   = 0;
-        deferredDirRead_  = true; // poll() will dispatch nfsClient_.readDirAsync(0) safely
+        browseExportPending_ = false;
+        if (explicitExportRequest) {
+            browseBasicLen_  = 0;
+            browseBasicPos_  = 0;
+            deferredDirRead_ = true; // poll() will dispatch nfsClient_.readDirAsync(0) safely
+        }
         return;
     }
 
@@ -464,6 +469,7 @@ void Drive1581::onIecClose(uint8_t channel) {
 
     // Exit export browser stream cleanly if channel 0 closes after LOAD "$",8
     if (browseExportMode_ && channel == 0) {
+        browseExportMode_ = false;
         browseBasicPos_ = 0;
         return;
     }
@@ -653,6 +659,7 @@ void Drive1581::parseChannel15Command(const char* rawCmd, size_t len) {
         strncpy(cfg_.imageName, img, sizeof(cfg_.imageName) - 1);
         cfg_.imageName[sizeof(cfg_.imageName) - 1] = '\0';
         browseExportMode_ = false; // Return LOAD "$",8 to mounted .D81 directory mode
+        browseExportPending_ = false;
         saveConfig();
         if (!nfsClient_.selectImage(cfg_.imageName)) {
             setStatus(74, "DRIVE NOT READY");
@@ -664,11 +671,12 @@ void Drive1581::parseChannel15Command(const char* rawCmd, size_t len) {
     
     // 4. LIST: -> Query NFS export directory via NFSPROC3_READDIR
     if (strncmp(cmd, "LIST:", 5) == 0 || strcmp(cmd, "LIST") == 0) {
-        browseExportMode_ = true;
+        browseExportMode_ = false;
+        browseExportPending_ = true;
         browseBasicLen_   = 0;
         browseBasicPos_   = 0;
         if (!nfsClient_.readDirAsync(0)) {
-            browseExportMode_ = false;
+            browseExportPending_ = false;
             setStatus(74, "DRIVE NOT READY");
         } else {
             deferredDirRead_ = true;
@@ -680,6 +688,7 @@ void Drive1581::parseChannel15Command(const char* rawCmd, size_t len) {
     // 5. NEWD81:FILENAME.D81,DISKNAME,ID -> Create 800KB .D81 on NFS & format
     if (strncmp(cmd, "NEWD81:", 7) == 0) {
         browseExportMode_ = false;
+        browseExportPending_ = false;
         startNewD81Provisioning(cmd + 7);
         return;
     }
