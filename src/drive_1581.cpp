@@ -104,15 +104,15 @@ void Drive1581::poll() {
 
     // 2. Retry any deferred NFS I/O that previously yielded due to Wi-Fi/NFS client busy
     if (deferredSectorRead_) {
-        if (this->requestSectorRead(activeTrack_, activeSector_)) {
-            deferredSectorRead_ = false;
+        if (iecBus_.getState() != IecProtocolState::ATN_ACTIVE_RECV && nfsClient_.isReady()) {
+            this->requestSectorRead(activeTrack_, activeSector_);
         }
         return;
     }
 
     if (deferredSectorWrite_) {
-        if (this->requestSectorWrite(activeTrack_, activeSector_, sectorBuf_)) {
-            deferredSectorWrite_ = false;
+        if (iecBus_.getState() != IecProtocolState::ATN_ACTIVE_RECV && nfsClient_.isReady()) {
+            this->requestSectorWrite(activeTrack_, activeSector_, sectorBuf_);
         }
         return;
     }
