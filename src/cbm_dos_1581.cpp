@@ -422,12 +422,12 @@ bool CbmDos1581::executeDosCommand(const char *cmd)
     // 2. NEW / FORMAT (N0:DISKNAME,ID or N:DISKNAME,ID)
     if (op == 'N')
     {
-        const char *p = strchr(clean, ':');
-        if (!p)
+        if (clean[1] != ':' && !(clean[1] == '0' && clean[2] == ':'))
         {
-            setError(34);
+            setError(30);
             return false;
         }
+        const char *p = clean + ((clean[1] == ':') ? 2 : 3);
         // Clear pending work
         _saveClosePending = false;
         _workIdx = 0;
