@@ -1,17 +1,19 @@
 #include "drive_1581.h"
+#include "debug_log.h"
 #include <LittleFS.h>
 #include <ESP8266WiFi.h>
 #include <cstring>
 #include <cstdio>
 
 namespace {
-constexpr const char* CONFIG_PATH = "/drive1581.cfg";
-constexpr uint32_t D81_TOTAL_BYTES = 819200UL; // 80 tracks * 40 sectors * 256 bytes
+    constexpr const char* CONFIG_PATH = "/drive1581.cfg";
+    constexpr uint32_t D81_TOTAL_BYTES = 819200UL; // 80 tracks * 40 sectors * 256 bytes
+    constexpr uint32_t D81_TRACK_BYTES = 40U * 256U;
 
-void appendU16LE(uint8_t* buf, size_t& pos, uint16_t val) {
-    buf[pos++] = val & 0xFF;
-    buf[pos++] = (val >> 8) & 0xFF;
-}
+    void appendU16LE(uint8_t* buf, size_t& pos, uint16_t val) {
+        buf[pos++] = val & 0xFF;
+        buf[pos++] = (val >> 8) & 0xFF;
+    }
 } // namespace
 
 char petsciiToAsciiChar(uint8_t c) {
@@ -42,87 +44,130 @@ void convertPetsciiPayloadToAscii(char* str) {
 
 
 Drive1581::Drive1581(KernelReactor& reactor, IecBus& iecBus, NfsClient& nfsClient)
-    : reactor_(reactor), iecBus_(iecBus), nfsClient_(nfsClient), dos_() {
-        memset(openNameBuf_, 0, sizeof(openNameBuf_));
-        memset(channelOpen_, 0, sizeof(channelOpen_));
-        memset(openNameLen_, 0, sizeof(openNameLen_));
-}
+    : reactor_(reactor), iecBus_(iecBus), nfsClient_(nfsClient), dos_() {}
 
 void Drive1581::begin() {
     if (!LittleFS.begin()) {
-        //Serial.println(F("[FS] LittleFS mount failed, formatting..."));
+        debugLogPrintln(F("[FS] LittleFS mount failed, formatting..."));
         LittleFS.format();
         if (!LittleFS.begin()) {
-            //Serial.println(F("[FS] LittleFS mount failed after format!"));
+            debugLogPrintln(F("[FS] LittleFS mount failed after format!"));
         }
     }
     loadConfig();
     dos_.attachStorage(this);
 }
 
+/// Because IecBus::poll() handles the real-time IEC wire protocol, 
+/// Drive1581::poll() acts as the non-blocking coordinator between IecBus, 
+/// CbmDos1581, and NfsClient.
 void Drive1581::poll() {
-    // 1. Strict BUS_IDLE: Safe to start deferred commands, opens, and closes
-    //    (Guarantees 0x3F UNLISTEN has finished and ATN is back HIGH)
-    if (iecBus_.isIdle()) {
-        if (cmdPending_) {
-            cmdPending_ = false;
-            Serial.printf("[CMD15] len=%u cmd='%s'\n", cmdLen_, cmdBuf_);
-            parseChannel15Command(reinterpret_cast<const uint8_t*>(cmdBuf_), cmdLen_);
-            cmdLen_ = 0;
+    char command[sizeof(pendingChannel15Commands_[0])];
+    if (takePendingChannel15Command(command, sizeof(command))) {
+        nfsCommandAwaitingResult_ = false;
+        parseChannel15Command(command, strlen(command));
+        if (!nfsCommandAwaitingResult_) {
+            iecBus_.releaseHostForCommand();
         }
+        return;
+    }
 
+    if (nfsStartPending_) {
+        nfsStartPending_ = false;
+        nfsClient_.begin(cfg_.nfsServer, cfg_.nfsExport, cfg_.imageName);
+    }
+
+    // 1. Let handleReactorEvent() drive multi-step 800KB .D81 provisioning asynchronously
+    if (provState_ != ImageProvisionState::IDLE) {
+        return;
+    }
+
+    // Closing a read before EOI must cancel its DOS state or later opens stay blocked.
+    for (uint8_t ch = 0; ch < 15; ++ch) {
+        uint16_t channelMask = static_cast<uint16_t>(1U << ch);
+        if ((pendingCloseMask_ & channelMask) && dos_.isReadActiveOnChannel(ch)) {
+            pendingCloseMask_ &= ~channelMask;
+            deferredSectorRead_ = false;
+            cancelledReadAwaitingNfs_ = !nfsClient_.isReady();
+            dos_.closeChannel(ch);
+            return;
+        }
+    }
+
+    // Drain an abandoned NFS reply before allowing another read to own the DOS state.
+    if (cancelledReadAwaitingNfs_) {
+        if (!nfsClient_.isReady()) {
+            return;
+        }
+        cancelledReadAwaitingNfs_ = false;
+    }
+
+    // 2. Retry any deferred NFS I/O that previously yielded due to Wi-Fi/NFS client busy
+    if (deferredSectorRead_) {
+        if (iecBus_.getState() != IecProtocolState::ATN_ACTIVE_RECV && nfsClient_.isReady()) {
+            this->requestSectorRead(activeTrack_, activeSector_);
+        }
+        return;
+    }
+
+    if (deferredSectorWrite_) {
+        if (iecBus_.getState() != IecProtocolState::ATN_ACTIVE_RECV && nfsClient_.isReady()) {
+            this->requestSectorWrite(activeTrack_, activeSector_, sectorBuf_);
+        }
+        return;
+    }
+
+    // Inside Drive1581::poll():
+    if (deferredDirRead_) {
+        if (nfsClient_.isReady()) {
+            nfsClient_.readDirAsync(0);
+        }
+        return;
+    }
+
+    // 3. Process queued channel opens & closes when CbmDos1581 is ready
+    if (!dos_.isBusy()) {
+        // Process pending closes first so SAVE flushes BAM/directory before any new OPEN
         if (pendingCloseMask_ != 0) {
             for (uint8_t ch = 0; ch < 15; ++ch) {
                 if (pendingCloseMask_ & (1U << ch)) {
                     pendingCloseMask_ &= ~(1U << ch);
                     dos_.closeChannel(ch);
-                    break;
+                    return; // One state-machine operation per poll tick
                 }
             }
         }
 
-        if (!dos_.isBusy() && pendingOpenMask_ != 0) {
+        // Process pending channel opens (0..14) using filename buffered in IecBus
+        if (pendingOpenMask_ != 0) {
             for (uint8_t ch = 0; ch < 15; ++ch) {
                 if (pendingOpenMask_ & (1U << ch)) {
                     pendingOpenMask_ &= ~(1U << ch);
-                    bool isWrite = (ch == 1) || (strstr(openNameBuf_[ch], ",W") != nullptr);
-                    channelOpen_[ch] = dos_.openChannel(ch, openNameBuf_[ch], isWrite);
-                    openNameLen_[ch] = 0;
-                    break; // Process one channel per poll() to keep loop latency tiny
+                    const IecChannel& iecCh = iecBus_.getChannel(ch);
+
+                    // Channel 1 is SAVE by convention; also check ",W" / ",P,W" / ",S,W" modifiers
+                    bool isWrite = (ch == 1) || (strstr(iecCh.nameOrCmd, ",W") != nullptr);
+                    dos_.openChannel(ch, iecCh.nameOrCmd, isWrite);
+                    return;
                 }
             }
         }
     }
-
-    // 2. Non-blocking async NFS pump: Safe even while holding CLK low in TALK_DATA_LOOP
-    bool canNet = iecBus_.isIdle() || iecBus_.isWaitingTalk() || dos_.isBusy();
-
-    if (deferredSectorRead_ && nfsClient_.isReady() && canNet) {
-        deferredSectorRead_ = false;
-        uint32_t offset = (static_cast<uint32_t>(activeTrack_ - 1) * 40U + activeSector_) * 256U;
-        nfsClient_.readAsync(offset, 256, sectorBuf_);
-    } else if (deferredSectorWrite_ && nfsClient_.isReady() && canNet) {
-        deferredSectorWrite_ = false;
-        uint32_t offset = (static_cast<uint32_t>(activeTrack_ - 1) * 40U + activeSector_) * 256U;
-        Serial.printf("[NFS WR] T=%u S=%u off=0x%X b0=%02X b1=%02X b2=%02X\n",
-            activeTrack_, activeSector_, offset, sectorBuf_[0], sectorBuf_[1], sectorBuf_[2]);
-
-        nfsClient_.writeAsync(offset, 256, sectorBuf_);
-    } else if (deferredDirRead_ && nfsClient_.isReady() && canNet) {
-        deferredDirRead_ = false;
-        nfsClient_.readDirAsync(0);
-    }
 }
+
 
 bool Drive1581::requestSectorRead(uint8_t track, uint8_t sector) {
     if (track < 1 || track > 80 || sector >= 40) {
         return false;
     }
-    activeTrack_ = track;
+
+    activeTrack_  = track;
     activeSector_ = sector;
 
-    // Defer UDP packet transmission until the active IEC ATN/LISTEN frame completes
-    if (!iecBus_.isIdle() || !nfsClient_.isReady()) {
+    // Defer UDP packet transmission only while ATN command reception is actively clocking
+    // or while NfsClient already has an RPC in flight.
+    // (During TALK_DATA_LOOP or BURST_READ_SECTOR, CLK is held steady so UDP I/O is safe.)
+    if (iecBus_.getState() == IecProtocolState::ATN_ACTIVE_RECV || !nfsClient_.isReady()) {
         deferredSectorRead_ = true;
         return true;
     }
@@ -130,7 +175,10 @@ bool Drive1581::requestSectorRead(uint8_t track, uint8_t sector) {
     uint32_t offset = (static_cast<uint32_t>(track - 1) * 40U + sector) * 256U;
     if (!nfsClient_.readAsync(offset, 256, sectorBuf_)) {
         deferredSectorRead_ = true;
+        return true;
     }
+
+    deferredSectorRead_ = false;
     return true;
 }
 
@@ -138,11 +186,17 @@ bool Drive1581::requestSectorWrite(uint8_t track, uint8_t sector, const uint8_t*
     if (track < 1 || track > 80 || sector >= 40 || data == nullptr) {
         return false;
     }
-    activeTrack_ = track;
+
+    activeTrack_  = track;
     activeSector_ = sector;
     memcpy(sectorBuf_, data, 256);
 
-    if (!iecBus_.isIdle() || !nfsClient_.isReady()) {
+    // Defer while ATN is actively clocking unless an accepted NFS command is
+    // already holding the host, or while NfsClient has another RPC in flight.
+    // (During BURST_WRITE_SECTOR or post-SAVE BAM/dir flush, UDP I/O is safe.)
+    if ((iecBus_.getState() == IecProtocolState::ATN_ACTIVE_RECV &&
+         !nfsCommandAwaitingResult_) ||
+        !nfsClient_.isReady()) {
         deferredSectorWrite_ = true;
         return true;
     }
@@ -150,17 +204,53 @@ bool Drive1581::requestSectorWrite(uint8_t track, uint8_t sector, const uint8_t*
     uint32_t offset = (static_cast<uint32_t>(track - 1) * 40U + sector) * 256U;
     if (!nfsClient_.writeAsync(offset, 256, sectorBuf_)) {
         deferredSectorWrite_ = true;
+        return true;
     }
+
+    deferredSectorWrite_ = false;
     return true;
 }
 
 bool Drive1581::loadConfig() {
-    if (!LittleFS.exists(CONFIG_PATH)) return false;
+    if (!LittleFS.exists(CONFIG_PATH)) {
+        return false;
+    }
+
     File f = LittleFS.open(CONFIG_PATH, "r");
-    if (!f) return false;
-    size_t n = f.read(reinterpret_cast<uint8_t*>(&cfg_), sizeof(cfg_));
+    if (!f) {
+        return false;
+    }
+
+    size_t fileSize = f.size();
+    if (fileSize == 0) {
+        f.close();
+        return false;
+    }
+
+    // Initialize a fresh struct with defaults so any newly added trailing fields
+    // (like debugLogging = false) keep their safe defaults on older config files
+    DriveConfig loaded{};
+    size_t bytesToRead = (fileSize < sizeof(loaded)) ? fileSize : sizeof(loaded);
+    size_t n = f.read(reinterpret_cast<uint8_t*>(&loaded), bytesToRead);
     f.close();
-    return n == sizeof(cfg_);
+
+    if (n != bytesToRead) {
+        return false;
+    }
+
+    // Sanity-check deviceNumber (IEC devices are valid in range 4..30)
+    if (loaded.deviceNumber < 4 || loaded.deviceNumber > 30) {
+        loaded.deviceNumber = 8;
+    }
+
+    cfg_ = loaded;
+
+    // Upgrade the on-flash config file automatically if the struct grew
+    if (fileSize != sizeof(cfg_)) {
+        saveConfig();
+    }
+
+    return true;
 }
 
 bool Drive1581::saveConfig() {
@@ -177,20 +267,39 @@ void Drive1581::setStatus(uint8_t code, const char* msg, uint8_t track, uint8_t 
 }
 
 void Drive1581::handleReactorEvent(const ReactorEvent& ev) {
+    if (nfsCommandAwaitingResult_ &&
+        (ev.type == EventType::NFS_ERROR ||
+         ev.type == EventType::NFS_IO_FAILED ||
+         (ev.type == EventType::NFS_MOUNTED && ev.arg1 != 1))) {
+        nfsCommandAwaitingResult_ = false;
+        iecBus_.releaseHostForCommand();
+    }
+
     switch (ev.type) {
         case EventType::WIFI_CONNECTED:
             if (cfg_.nfsServer[0] != '\0' && cfg_.nfsExport[0] != '\0') {
-                nfsClient_.begin(cfg_.nfsServer, cfg_.nfsExport, cfg_.imageName);
+                nfsStartPending_ = true;
             }
             break;
 
         case EventType::NFS_MOUNTED:
-            Serial.printf("[NFS] Mounted! arg1=%u\n", ev.arg1);
+            debugLogPrintf("[NFS] Mounted! arg1=%u", ev.arg1);
             if (ev.arg1 == 1) {
-                // Image handle resolved -> mount Track 40 header & BAM
-                dos_.beginMountSystemTrack();
-                setStatus(0, "IMAGE MOUNTED");
+                // Image handle resolved (initial boot OR after CD:/MOUNT:) ->
+                // Always reload Track 40 header & BAM for the newly selected .D81 image
+                pendingOpenMask_  = 0;
+                pendingCloseMask_ = 0;
+                if (dos_.beginMountSystemTrack()) {
+                    setStatus(0, "IMAGE MOUNTING");
+                } else {
+                    setStatus(74, "DRIVE NOT READY");
+                    if (nfsCommandAwaitingResult_) {
+                        nfsCommandAwaitingResult_ = false;
+                        iecBus_.releaseHostForCommand();
+                    }
+                }
             } else {
+                // NFS export mounted without an active .D81 image file yet
                 setStatus(0, "EXPORT MOUNTED");
             }
             break;
@@ -204,32 +313,107 @@ void Drive1581::handleReactorEvent(const ReactorEvent& ev) {
             break;
 
         case EventType::NFS_DIR_LISTED:
+            deferredDirRead_ = false;
             buildExportDirectoryBasic();
             setStatus(0, "DIR LIST READY", ev.arg1, 0);
             break;
 
         case EventType::NFS_SECTOR_READY:
-            dos_.onSectorReadComplete(activeTrack_, activeSector_, sectorBuf_);
+            if (burstSectorInFlight_) {
+                // sectorBuf_ now holds the requested 256-byte burst sector
+                burstSectorInFlight_ = false;
+                burstSectorReady_    = true;
+            } else {
+                dos_.onSectorReadComplete(activeTrack_, activeSector_, sectorBuf_);
+                if (dos_.isSystemMounted()) {
+                    setStatus(0, "IMAGE MOUNTED");
+                    if (nfsCommandAwaitingResult_) {
+                        nfsCommandAwaitingResult_ = false;
+                        iecBus_.releaseHostForCommand();
+                    }
+                }
+            }
             break;
 
         case EventType::NFS_SECTOR_WRITTEN:
             if (provState_ == ImageProvisionState::WRITING_ZERO_BLOCKS) {
                 provOffset_ += sizeof(zeroChunk_);
+                if ((provOffset_ % D81_TRACK_BYTES) == 0) {
+                    debugLogPrintf("[NFS] D81 zero-fill track %lu/80",
+                                   static_cast<unsigned long>(provOffset_ / D81_TRACK_BYTES));
+                }
                 advanceNewD81Provisioning();
+            } else if (burstSectorInFlight_) {
+                // 256-byte burst sector commit completed cleanly
+                burstSectorInFlight_ = false;
+                burstSectorReady_    = true;
             } else {
+                uint8_t writtenTrack = activeTrack_;
+                uint8_t writtenSector = activeSector_;
                 dos_.onSectorWriteComplete(activeTrack_, activeSector_);
-                if (provState_ == ImageProvisionState::FORMATTING_1581 && dos_.isSystemMounted()) {
+                if (provState_ == ImageProvisionState::FORMATTING_1581) {
+                    debugLogPrintf("[NFS] D81 format sector T=%u S=%u written",
+                                   static_cast<unsigned>(writtenTrack),
+                                   static_cast<unsigned>(writtenSector));
+                }
+                if (provState_ == ImageProvisionState::FORMATTING_1581 && !dos_.isBusy()) {
                     provState_ = ImageProvisionState::IDLE;
                     saveConfig();
                     setStatus(0, "D81 CREATED");
+                    if (nfsCommandAwaitingResult_) {
+                        nfsCommandAwaitingResult_ = false;
+                        iecBus_.releaseHostForCommand();
+                    }
                 }
             }
             break;
 
+        case EventType::NFS_IO_FAILED:
+            deferredSectorRead_  = false;
+            deferredSectorWrite_ = false;
+            deferredDirRead_     = false;
+
+            if (static_cast<NfsIoOperation>(ev.arg1) == NfsIoOperation::DIRECTORY_READ) {
+                browseExportMode_ = false;
+                browseExportPending_ = false;
+                browseBasicLen_   = 0;
+                browseBasicPos_   = 0;
+                setStatus(74, "NFS DIRECTORY READ FAILED", 0,
+                          static_cast<uint8_t>(ev.arg2));
+            } else {
+                bool writeOperation =
+                    static_cast<NfsIoOperation>(ev.arg1) == NfsIoOperation::SECTOR_WRITE;
+
+                if (burstSectorInFlight_) {
+                    burstSectorInFlight_ = false;
+                    burstSectorReady_ = true;
+                    // Latch 1581 burst error code (0x04 = Read Error, 0x05 = Write Error)
+                    burstLastError_ = writeOperation ? 0x05 : 0x04;
+                } else {
+                    dos_.onStorageError(writeOperation);
+                }
+
+                provState_ = ImageProvisionState::IDLE;
+                setStatus(74, writeOperation ? "NFS WRITE FAILED" : "NFS READ FAILED",
+                          activeTrack_, activeSector_);
+            }
+            if (nfsCommandAwaitingResult_) {
+                nfsCommandAwaitingResult_ = false;
+                iecBus_.releaseHostForCommand();
+            }
+            break;
+
         case EventType::NFS_ERROR:
-            //Serial.printf("[NFS] Error code=%u\n", ev.arg1);
-            provState_ = ImageProvisionState::IDLE;
+            // debugLogPrintf("[NFS] Error code=%u", ev.arg1);
+            burstSectorInFlight_ = false;
+            burstSectorReady_    = false;
+            burstLastError_      = 0x0F; // Drive not ready
+            provState_           = ImageProvisionState::IDLE;
             setStatus(74, "DRIVE NOT READY", 0, static_cast<uint8_t>(ev.arg1));
+            if (nfsCommandAwaitingResult_) {
+                nfsCommandAwaitingResult_ = false;
+                iecBus_.releaseHostForCommand();
+            }
             break;
 
         default:
@@ -238,160 +422,190 @@ void Drive1581::handleReactorEvent(const ReactorEvent& ev) {
 }
 
 void Drive1581::onIecOpen(uint8_t channel) {
-    if (channel < 15) {
-        if (pendingCloseMask_ & (1U << channel)) {
-            pendingCloseMask_ &= ~(1U << channel);
-            dos_.closeChannel(channel);
-        }
-        pendingOpenMask_ &= ~(1U << channel);
-        channelOpen_[channel] = false;
-        openNameLen_[channel] = 0;
-        openNameBuf_[channel][0] = '\0';
-        if (channel == 0) {
-            browseExportMode_ = false;
-        }
+    if (channel >= 16) {
+        return;
     }
+
+    const IecChannel& ch = iecBus_.getChannel(channel);
+
+    // Case 1: Command/Error Channel 15 (e.g., OPEN 1,8,15,"CD:GAME.D81" or PRINT#15,"I0")
+    if (channel == 15) {
+        if (ch.bufferLen > 0) {
+            this->queueChannel15Command(ch.nameOrCmd, ch.bufferLen);
+        }
+        return;
+    }
+
+    bool explicitExportRequest = strncasecmp(ch.nameOrCmd, "$:*.D81", 7) == 0;
+    bool pendingExportRequest = browseExportPending_ && strcmp(ch.nameOrCmd, "$") == 0;
+    if (channel == 0 && (explicitExportRequest || pendingExportRequest)) {
+        browseExportMode_ = true;
+        browseExportPending_ = false;
+        if (explicitExportRequest) {
+            browseBasicLen_  = 0;
+            browseBasicPos_  = 0;
+            deferredDirRead_ = true; // poll() will dispatch nfsClient_.readDirAsync(0) safely
+        }
+        return;
+    }
+
+    // Case 3: Standard .D81 File Open (Channels 0..14)
+    // Defer dos_.openChannel() to Drive1581::poll() so NFS sector reads don't block ATN exit
+    pendingOpenMask_  |= (1U << channel);
+    pendingCloseMask_ &= ~(1U << channel);
 }
 
 void Drive1581::onIecClose(uint8_t channel) {
-    if (channel >= 15) return;
-    channelOpen_[channel] = false;
-    openNameLen_[channel] = 0;
-    pendingOpenMask_ &= ~(1U << channel);
-    if (browseExportMode_ && channel == 0) {
-        browseExportMode_ = false;
+    if (channel >= 16) {
         return;
     }
+
+    // Channel 15: IecBus already loops 0..14 and calls onIecClose() for each open channel,
+    // so here we just reset channel 15's status read pointer
+    if (channel == 15) {
+        statusPos_ = 0;
+        return;
+    }
+
+    // Exit export browser stream cleanly if channel 0 closes after LOAD "$",8
+    if (browseExportMode_ && channel == 0) {
+        browseExportMode_ = false;
+        browseBasicPos_ = 0;
+        return;
+    }
+
+    // Cancel any unexecuted open request and flag channel for async close in poll()
+    pendingOpenMask_  &= ~(1U << channel);
     pendingCloseMask_ |= (1U << channel);
 }
 
 bool Drive1581::onIecWriteByte(uint8_t channel, uint8_t byte, bool eoi) {
-    if (channel >= 16) return false;
-
-    if (channel < 15 && (pendingCloseMask_ & (1U << channel))) {
-        pendingCloseMask_ &= ~(1U << channel);
-        dos_.closeChannel(channel);
+    if (channel >= 16) {
+        return false;
     }
-    
-    // 1. Channel 15: CBM DOS / Wi-Fi / NFS Command Channel
+
+    // Channel 15: IecBus buffers PRINT#15 commands into _channels[15].nameOrCmd;
+    // when EOI arrives, parse the complete command string
     if (channel == 15) {
-        if (cmdLen_ < sizeof(cmdBuf_) - 1) {
-            cmdBuf_[cmdLen_++] = static_cast<char>(byte);
-            cmdBuf_[cmdLen_] = '\0';
-        }
-        if (eoi || byte == '\r') {
-            cmdPending_ = true; // Keep cmdLen_ intact until poll() executes it!
+        if (eoi) {
+            const IecChannel& ch = iecBus_.getChannel(15);
+            if (ch.bufferLen > 0) {
+                return this->queueChannel15Command(ch.nameOrCmd, ch.bufferLen);
+            }
         }
         return true;
     }
 
-    // 2. If OPEN was deferred via pendingOpenMask_, flush it now before streaming data bytes
-    if (channel < 15 && (pendingOpenMask_ & (1U << channel))) {
-        pendingOpenMask_ &= ~(1U << channel);
-        bool isWrite = (channel == 1) || (strstr(openNameBuf_[channel], ",W") != nullptr);
-        channelOpen_[channel] = dos_.openChannel(channel, openNameBuf_[channel], isWrite);
-        openNameLen_[channel] = 0;
-    }
+    // Channels 0..14: Forward byte to CbmDos1581::writeNextByte()
+    bool ok = dos_.writeNextByte(channel, byte);
 
-    // 3. Channels 0-14: If channel is already open, stream file payload bytes (SAVE)
-    if (channelOpen_[channel]) {
-        return dos_.writeNextByte(channel, byte);
-    }
-
-    // 4. Otherwise, accumulate filename bytes during OPEN secondary address phase
-    if (openNameLen_[channel] < sizeof(openNameBuf_[0]) - 1) {
-        openNameBuf_[channel][openNameLen_[channel]++] = static_cast<char>(byte);
-        openNameBuf_[channel][openNameLen_[channel]] = '\0';
-    }
-
+    // If EOI arrived on SAVE / sequential write, queue channel close to flush final sector & BAM
     if (eoi) {
-        // Special prefix "$:*.D81" or "$@" lists .D81 images in the NFS export
-        if (channel == 0 &&
-            (strncmp(openNameBuf_[0], "$:*.D81", 7) == 0 || strncmp(openNameBuf_[0], "$@", 2) == 0)) {
-            browseExportMode_ = true;
-            browseBasicPos_ = 0;
-            nfsClient_.readDirAsync(0);
-            openNameLen_[channel] = 0;
-            return true;
-        }
-
-        // Defer dos_.openChannel() until UNLISTEN (0x3F) + ATN HIGH in Drive1581::poll()
-        pendingOpenMask_ |= (1U << channel);
-        return true;
+        pendingCloseMask_ |= (1U << channel);
     }
 
+    return ok;
+}
+
+bool Drive1581::queueChannel15Command(const char* rawCmd, size_t len) {
+    if (pendingChannel15CommandSize_ >= PENDING_CHANNEL15_COMMAND_COUNT) {
+        setStatus(74, "COMMAND QUEUE FULL");
+        return false;
+    }
+
+    char* queuedCommand = pendingChannel15Commands_[pendingChannel15CommandHead_];
+    size_t copyLen = (len < sizeof(pendingChannel15Commands_[0]) - 1)
+                         ? len
+                         : sizeof(pendingChannel15Commands_[0]) - 1;
+    memcpy(queuedCommand, rawCmd, copyLen);
+    queuedCommand[copyLen] = '\0';
+    pendingChannel15CommandHead_ =
+        (pendingChannel15CommandHead_ + 1) % PENDING_CHANNEL15_COMMAND_COUNT;
+    ++pendingChannel15CommandSize_;
+    iecBus_.holdHostForCommand();
+    return true;
+}
+
+bool Drive1581::takePendingChannel15Command(char* command, size_t capacity) {
+    if (pendingChannel15CommandSize_ == 0 || capacity == 0) {
+        return false;
+    }
+
+    const char* queuedCommand = pendingChannel15Commands_[pendingChannel15CommandTail_];
+    size_t copyLen = strnlen(queuedCommand, sizeof(pendingChannel15Commands_[0]));
+    if (copyLen >= capacity) {
+        copyLen = capacity - 1;
+    }
+    memcpy(command, queuedCommand, copyLen);
+    command[copyLen] = '\0';
+    pendingChannel15Commands_[pendingChannel15CommandTail_][0] = '\0';
+    pendingChannel15CommandTail_ =
+        (pendingChannel15CommandTail_ + 1) % PENDING_CHANNEL15_COMMAND_COUNT;
+    --pendingChannel15CommandSize_;
     return true;
 }
 
 IecReadResult Drive1581::onIecReadByte(uint8_t channel, uint8_t& outByte, bool& outEoi) {
-    if (channel < 15 && (pendingCloseMask_ & (1U << channel))) {
-        pendingCloseMask_ &= ~(1U << channel);
-        dos_.closeChannel(channel);
+    outByte = 0;
+    outEoi  = false;
+
+    if (channel >= 16) {
+        return IecReadResult::END_OR_ERROR;
     }
 
-    // Flush any deferred OPEN on channels 0-14 before reading the first byte!
-    if (channel < 15 && (pendingOpenMask_ & (1U << channel))) {
-        if (dos_.isBusy()) {
-            return IecReadResult::WAIT_ASYNC; // Hold CLK low until previous SAVE/FORMAT completes
-        }
-        Serial.printf("[RD OPEN] ch=%u name='%s' dosState=%d\n", channel, openNameBuf_[channel], (int)dos_.getState());
-
-        pendingOpenMask_ &= ~(1U << channel);
-        bool isWrite = (channel == 1) || (strstr(openNameBuf_[channel], ",W") != nullptr);
-        channelOpen_[channel] = dos_.openChannel(channel, openNameBuf_[channel], isWrite);
-        openNameLen_[channel] = 0;
-    }
-
-    // 1. Channel 15: Stream CBM DOS ASCII error/status message
+    // 1. Channel 15: Stream DOS status string (from Drive1581 or CbmDos1581)
     if (channel == 15) {
-        if (statusPos_ == 0) {
-            if (statusStr_[0] == '\0') {
-                setStatus(0, "OK", 0, 0);
-            }
-            strncpy(statusTxBuf_, statusStr_, sizeof(statusTxBuf_) - 1);
-            statusTxBuf_[sizeof(statusTxBuf_) - 1] = '\0';
-            statusTxLen_ = strlen(statusTxBuf_);
-            setStatus(0, "OK", 0, 0);
+        // If CbmDos1581 has a latched DOS error/status, sync it into statusStr_
+        if (statusPos_ == 0 && dos_.getLastErrorCode() != 0) {
+            const char* dosMsg = dos_.getStatusString();
+            snprintf(statusStr_, sizeof(statusStr_), "%s\r", dosMsg);
         }
 
-        if (statusPos_ >= statusTxLen_) {
+        size_t len = strlen(statusStr_);
+        if (len == 0) {
+            this->setStatus(0, "OK", 0, 0);
+            len = strlen(statusStr_);
+        }
+
+        if (statusPos_ >= len) {
+            this->setStatus(0, "OK", 0, 0);
             statusPos_ = 0;
             return IecReadResult::END_OR_ERROR;
         }
 
-        outByte = static_cast<uint8_t>(statusTxBuf_[statusPos_++]);
-        outEoi = (statusPos_ >= statusTxLen_);
-        if (outEoi) {
+        outByte = static_cast<uint8_t>(statusStr_[statusPos_++]);
+        if (statusPos_ >= len) {
+            outEoi = true;
+            this->setStatus(0, "OK", 0, 0);
             statusPos_ = 0;
         }
         return IecReadResult::BYTE_READY;
     }
 
-    // 2. NFS Export Directory Browser Mode (LOAD "$:*.D81",8)
+    // 2. Export Browser Mode: Stream generated BASIC listing of .D81 images on NFS
     if (browseExportMode_ && channel == 0) {
-        if (browseBasicLen_ == 0) {
-            // Still waiting on async NFSPROC3_READDIR reply
+        if (deferredDirRead_) {
             return IecReadResult::WAIT_ASYNC;
         }
         if (browseBasicPos_ >= browseBasicLen_) {
-            browseBasicPos_ = 0;
-            browseExportMode_ = false;
             return IecReadResult::END_OR_ERROR;
         }
+
         outByte = browseBasicBuf_[browseBasicPos_++];
-        outEoi = (browseBasicPos_ >= browseBasicLen_);
-        if (outEoi) {
-            browseBasicPos_ = 0;
-            browseExportMode_ = false;
-        }
+        outEoi  = (browseBasicPos_ >= browseBasicLen_);
         return IecReadResult::BYTE_READY;
     }
 
-    // 3. Channels 0-14: Stream active .D81 file or directory bytes from CbmDos1581
+    // 3. Wait if this channel's dos_.openChannel() is still queued in poll()
+    if (pendingOpenMask_ & (1U << channel)) {
+        return IecReadResult::WAIT_ASYNC;
+    }
+
+    // 4. Delegate directly to CbmDos1581::readNextByte()
     return dos_.readNextByte(channel, outByte, outEoi);
 }
 
-void Drive1581::parseChannel15Command(const uint8_t* rawCmd, size_t len) {
+void Drive1581::parseChannel15Command(const char* rawCmd, size_t len) {
     char cmd[128];
     size_t copyLen = (len < sizeof(cmd) - 1) ? len : (sizeof(cmd) - 1);
     memcpy(cmd, rawCmd, copyLen);
@@ -413,7 +627,9 @@ void Drive1581::parseChannel15Command(const uint8_t* rawCmd, size_t len) {
         if (!comma) { setStatus(30, "SYNTAX ERROR"); return; }
         *comma = '\0';
         strncpy(cfg_.wifiSsid, cmd + 5, sizeof(cfg_.wifiSsid) - 1);
+        cfg_.wifiSsid[sizeof(cfg_.wifiSsid) - 1] = '\0';
         strncpy(cfg_.wifiPass, comma + 1, sizeof(cfg_.wifiPass) - 1);
+        cfg_.wifiPass[sizeof(cfg_.wifiPass) - 1] = '\0';
         saveConfig();
         WiFi.begin(cfg_.wifiSsid, cfg_.wifiPass);
         setStatus(0, "WIFI CONNECTING");
@@ -426,8 +642,11 @@ void Drive1581::parseChannel15Command(const uint8_t* rawCmd, size_t len) {
         if (!comma) { setStatus(30, "SYNTAX ERROR"); return; }
         *comma = '\0';
         strncpy(cfg_.nfsServer, cmd + 4, sizeof(cfg_.nfsServer) - 1);
+        cfg_.nfsServer[sizeof(cfg_.nfsServer) - 1] = '\0';
         strncpy(cfg_.nfsExport, comma + 1, sizeof(cfg_.nfsExport) - 1);
+        cfg_.nfsExport[sizeof(cfg_.nfsExport) - 1] = '\0';
         saveConfig();
+        nfsCommandAwaitingResult_ = true;
         nfsClient_.begin(cfg_.nfsServer, cfg_.nfsExport, cfg_.imageName);
         setStatus(0, "NFS MOUNTING");
         return;
@@ -438,6 +657,9 @@ void Drive1581::parseChannel15Command(const uint8_t* rawCmd, size_t len) {
         const char* img = (cmd[0] == 'C') ? (cmd + 3) : (cmd + 6);
         if (img[0] == '\0') { setStatus(30, "SYNTAX ERROR"); return; }
         strncpy(cfg_.imageName, img, sizeof(cfg_.imageName) - 1);
+        cfg_.imageName[sizeof(cfg_.imageName) - 1] = '\0';
+        browseExportMode_ = false; // Return LOAD "$",8 to mounted .D81 directory mode
+        browseExportPending_ = false;
         saveConfig();
         if (!nfsClient_.selectImage(cfg_.imageName)) {
             setStatus(74, "DRIVE NOT READY");
@@ -446,12 +668,18 @@ void Drive1581::parseChannel15Command(const uint8_t* rawCmd, size_t len) {
         }
         return;
     }
-
+    
     // 4. LIST: -> Query NFS export directory via NFSPROC3_READDIR
     if (strncmp(cmd, "LIST:", 5) == 0 || strcmp(cmd, "LIST") == 0) {
+        browseExportMode_ = false;
+        browseExportPending_ = true;
+        browseBasicLen_   = 0;
+        browseBasicPos_   = 0;
         if (!nfsClient_.readDirAsync(0)) {
+            browseExportPending_ = false;
             setStatus(74, "DRIVE NOT READY");
         } else {
+            deferredDirRead_ = true;
             setStatus(0, "LISTING EXPORT");
         }
         return;
@@ -459,14 +687,32 @@ void Drive1581::parseChannel15Command(const uint8_t* rawCmd, size_t len) {
 
     // 5. NEWD81:FILENAME.D81,DISKNAME,ID -> Create 800KB .D81 on NFS & format
     if (strncmp(cmd, "NEWD81:", 7) == 0) {
+        browseExportMode_ = false;
+        browseExportPending_ = false;
         startNewD81Provisioning(cmd + 7);
+        return;
+    }
+
+    // 5b. DEBUG:ON / DEBUG:OFF (or DEBUG:1 / DEBUG:0) -> Toggle verbose Reactor serial logging
+    if (strncmp(cmd, "DEBUG:", 6) == 0) {
+        const char* arg = cmd + 6;
+        if (strcasecmp(arg, "ON") == 0 || strcmp(arg, "1") == 0) {
+            cfg_.debugLogging = true;
+            saveConfig();
+            setStatus(0, "DEBUG LOG ON");
+        } else if (strcasecmp(arg, "OFF") == 0 || strcmp(arg, "0") == 0) {
+            cfg_.debugLogging = false;
+            saveConfig();
+            setStatus(0, "DEBUG LOG OFF");
+        } else {
+            setStatus(30, "SYNTAX ERROR");
+        }
         return;
     }
 
     // 6. Standard CBM DOS commands (S0:, R0:, N0:, V0:, I0)
     dos_.executeDosCommand(cmd);
-    strncpy(statusStr_, dos_.getStatusString(), sizeof(statusStr_) - 1);
-    statusStr_[sizeof(statusStr_) - 1] = '\0';
+    snprintf(statusStr_, sizeof(statusStr_), "%s\r", dos_.getStatusString());
     statusPos_ = 0;
 }
 
@@ -510,28 +756,43 @@ void Drive1581::startNewD81Provisioning(const char* args) {
         setStatus(74, "DRIVE NOT READY");
         return;
     }
+    nfsCommandAwaitingResult_ = true;
     setStatus(0, "CREATING D81");
 }
 
 void Drive1581::advanceNewD81Provisioning() {
     // Expand the newly created .D81 file to full 819,200 bytes (3,200 sectors)
-    // in 512-byte chunks before formatting Track 40 header/BAM.
+    // in 256-byte writes before formatting Track 40 header/BAM.
     if (provOffset_ < D81_TOTAL_BYTES) {
         if (!nfsClient_.writeAsync(provOffset_, sizeof(zeroChunk_), zeroChunk_)) {
             provState_ = ImageProvisionState::IDLE;
             setStatus(74, "DRIVE NOT READY");
+            if (nfsCommandAwaitingResult_) {
+                nfsCommandAwaitingResult_ = false;
+                iecBus_.releaseHostForCommand();
+            }
         }
         return;
     }
 
     // All 800 KB allocated on NFS server -> format with CBM DOS 1581 filesystem
     provState_ = ImageProvisionState::FORMATTING_1581;
+    debugLogPrintln(F("[NFS] D81 zero-fill complete; formatting"));
     char fmtCmd[40];
     snprintf(fmtCmd, sizeof(fmtCmd), "N0:%s,%s", provDiskName_, provDiskId_);
-    
-    dos_.executeDosCommand(fmtCmd);
-    strncpy(statusStr_, dos_.getStatusString(), sizeof(statusStr_) - 1);
-    statusStr_[sizeof(statusStr_) - 1] = '\0';
+
+    if (!dos_.executeDosCommand(fmtCmd)) {
+        provState_ = ImageProvisionState::IDLE;
+        snprintf(statusStr_, sizeof(statusStr_), "%s\r", dos_.getStatusString());
+        statusPos_ = 0;
+        debugLogPrintf("[DOS] D81 format start failed: %s", dos_.getStatusString());
+        if (nfsCommandAwaitingResult_) {
+            nfsCommandAwaitingResult_ = false;
+            iecBus_.releaseHostForCommand();
+        }
+        return;
+    }
+    snprintf(statusStr_, sizeof(statusStr_), "%s\r", dos_.getStatusString());
     statusPos_ = 0;
 }
 
@@ -546,8 +807,8 @@ void Drive1581::buildExportDirectoryBasic() {
     b[pos++] = 0x04;
 
     // Line 0: Reverse video export header
-    uint16_t nextAddr = 0x0401 + 32;
-    appendU16LE(b, pos, nextAddr);
+    size_t headerStart = pos;
+    appendU16LE(b, pos, 0x0000);
     appendU16LE(b, pos, 0); // Line number 0
     b[pos++] = 0x12;        // RVS ON
     b[pos++] = '"';
@@ -564,6 +825,9 @@ void Drive1581::buildExportDirectoryBasic() {
     memcpy(b + pos, "NFS 3D", 6);
     pos += 6;
     b[pos++] = 0x00;
+    uint16_t headerNext = 0x0401 + static_cast<uint16_t>(pos - 2);
+    b[headerStart] = headerNext & 0xFF;
+    b[headerStart + 1] = (headerNext >> 8) & 0xFF;
 
     // One BASIC line per .D81 file found in the NFS export
     uint8_t count = nfsClient_.getDirEntryCount();
@@ -619,49 +883,136 @@ void Drive1581::buildExportDirectoryBasic() {
 // ============================================================================
 
 bool Drive1581::onBurstPrepareRead(uint8_t track, uint8_t sector, uint8_t count) {
-    if (!dos_.isSystemMounted() || track < 1 || track > 80 || sector >= 40 || count == 0) {
-        return false;
+    // Validate 1581 geometry (Tracks 1..80, Sectors 0..39)
+    if (!dos_.isSystemMounted() || track < 1 || track > 80 || sector >= 40) {
+        burstTrack_          = track;
+        burstSector_         = sector;
+        burstRemaining_      = 0;
+        burstSectorInFlight_ = false;
+        burstSectorReady_    = false;
+        burstLastError_      = !dos_.isSystemMounted() ? 0x0F : 0x02; // 0x0F = Not Ready, 0x02 = Illegal T/S
+        return true; // Return true so IecBus enters BURST_READ_SECTOR and sends the error status byte
     }
-    burstTrack_ = track;
-    burstSector_ = sector;
-    burstRemaining_ = count;
 
-    // Pre-fetch the first requested 256-byte sector into sectorBuf_ over NFS
-    return requestSectorRead(burstTrack_, burstSector_);
+    burstTrack_          = track;
+    burstSector_         = sector;
+    burstRemaining_      = (count == 0) ? 1 : count;
+    burstSectorInFlight_ = true;
+    burstSectorReady_    = false;
+    burstLastError_      = 0x00;
+
+    // Kick off async NFS read for sector 0 immediately into sectorBuf_
+    this->requestSectorRead(burstTrack_, burstSector_);
+    return true;
 }
 
+/*
+
+3. How Drive1581::onBurstFetchNextSector() Should Signal Async Waits vs. Errors
+
+• Async NFS read still in progress: Set outStatus = 0x00 and return nullptr. 
+    serviceBurstReadTransfer() will hold off on consuming the CLK toggle until
+    your NFS callback populates the sector buffer.
+• Sector ready: Set outStatus = 0x00 (or 0x01 if your burst command uses 0x01 
+    for valid data) and return a pointer to the 256-byte sector buffer (const uint8_t*).
+• Read error (e.g., illegal track/sector 0x02 or read error 0x04): 
+    Set outStatus = errorCode (>= 0x02) and return nullptr. serviceBurstReadTransfer() 
+    immediately sends that single error status byte to the C128 and transitions cleanly 
+    to TRANSFER_COMPLETE.
+*/
 const uint8_t* Drive1581::onBurstFetchNextSector(uint8_t& outStatus) {
-    if (burstRemaining_ == 0) {
-        outStatus = 0x02; // File/Sector not found error
+    // 1. Report any latched geometry or NFS read error immediately
+    if (burstLastError_ != 0x00) {
+        outStatus       = burstLastError_;
+        burstLastError_ = 0x00;
         return nullptr;
     }
 
-    burstRemaining_--;
-    // 1581 Burst Status: 0x01 = Last sector in transfer, 0x00 = More sectors follow
-    outStatus = (burstRemaining_ == 0) ? 0x01 : 0x00;
+    // 2. If the async NFS read is still in flight, tell IecBus to keep waiting
+    if (!burstSectorReady_) {
+        outStatus = 0x00;
+        return nullptr;
+    }
 
-    // Advance track/sector for the next block using current interleave
+    // 3. Sector is ready in sectorBuf_: copy into a staging pointer or hand off
+    //    Note: Copy sectorBuf_ into a dedicated burstTxBuf_[256] if prefetching the next sector
+    //    immediately over NFS so incoming NFS packets never overwrite the sector being shifted out!
+    memcpy(burstTxBuf_, sectorBuf_, 256);
+    burstSectorReady_ = false;
+    outStatus = 0x00; // 0x00 = OK (valid 256-byte sector follows)
+
     if (burstRemaining_ > 0) {
-        burstSector_ = (burstSector_ + burstInterleave_) % 40;
-        if (burstSector_ == 0 && burstTrack_ < 80) {
-            burstTrack_++;
+        burstRemaining_--;
+    }
+
+    // 4. Prefetch the next consecutive sector over NFS while IecBus shifts out burstTxBuf_
+    if (burstRemaining_ > 0) {
+        this->advanceNextSector(burstTrack_, burstSector_);
+        if (burstTrack_ > 80) {
+            // Next sector wrapped past Track 80; latch error for the next frame
+            burstLastError_ = 0x02; // 27, READ ERROR / ILLEGAL TRACK OR SECTOR
+        } else {
+            burstSectorInFlight_ = true;
+            this->requestSectorRead(burstTrack_, burstSector_);
         }
     }
 
-    return sectorBuf_;
+    return burstTxBuf_;
 }
 
 bool Drive1581::onBurstCommitSector(uint8_t track, uint8_t sector, const uint8_t* data, uint8_t& outStatus) {
-    if (!dos_.isSystemMounted() || track < 1 || track > 80 || sector >= 40 || data == nullptr) {
-        outStatus = 0x02; // Illegal track/sector or drive not ready
-        return false;
+    // 1. Validate drive mount state and 1581 track/sector bounds before issuing NFS write
+    if (!dos_.isSystemMounted()) {
+        outStatus = 0x0F; // Drive not ready
+        return true;      // Done immediately so IecBus sends error status byte
+    }
+    if (track < 1 || track > 80 || sector >= 40) {
+        outStatus = 0x02; // Illegal track or sector
+        return true;
     }
 
-    if (!requestSectorWrite(track, sector, data)) {
-        outStatus = 0x05; // Write error
-        return false;
+    // 2. Check if our async NFS write already completed in handleReactorEvent()
+    if (burstSectorReady_) {
+        burstSectorReady_ = false;
+        outStatus         = burstLastError_; // 0x00 if NFS_SECTOR_WRITTEN, 0x05 if NFS_IO_FAILED
+        burstLastError_   = 0x00;
+        return true;
     }
 
-    outStatus = 0x00; // Burst write OK
-    return true;
+    // 3. Check if an NFS write error occurred without setting burstSectorReady_
+    if (burstLastError_ != 0x00) {
+        outStatus       = burstLastError_;
+        burstLastError_ = 0x00;
+        return true;
+    }
+
+    // 4. Start the async NFS sector write if not already in flight
+    if (!burstSectorInFlight_) {
+        burstSectorInFlight_ = true;
+        burstSectorReady_    = false;
+        burstLastError_      = 0x00;
+        this->requestSectorWrite(track, sector, data);
+    }
+
+    // Yield (return false) while NFS_SECTOR_WRITTEN is still pending;
+    // IecBus holds CLK steady so the C128 waits safely until the write finishes
+    return false;
+}
+
+void Drive1581::advanceNextSector(uint8_t& track, uint8_t& sector) {
+    // TODO: This needs rework
+    // 1581 disk geometry: 80 tracks (1..80), 40 logical sectors per track (0..39)
+    constexpr uint8_t MAX_TRACK_1581   = 80;
+    constexpr uint8_t SECTORS_PER_TRK  = 40;
+
+    sector++;
+    if (sector >= SECTORS_PER_TRK) {
+        sector = 0;
+        track++;
+        if (track > MAX_TRACK_1581) {
+            // Clamp or wrap past track 80 (commitBurstSector / fetchNextBurstByte
+            // should flag error status 0x02 / ILLEGAL TRACK OR SECTOR if track > 80)
+            track = MAX_TRACK_1581 + 1;
+        }
+    }
 }

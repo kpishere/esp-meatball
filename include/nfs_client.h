@@ -25,6 +25,12 @@ struct NfsDirEntry {
     bool isD81;
 };
 
+enum class NfsIoOperation : uint32_t {
+    DIRECTORY_READ = 1,
+    SECTOR_READ,
+    SECTOR_WRITE
+};
+
 enum class NfsState : uint8_t {
     UNINITIALIZED,
     RESOLVING_MOUNT_PORT,
@@ -98,10 +104,11 @@ private:
     NfsFileHandle imageFh_;
 
     NfsState state_ = NfsState::UNINITIALIZED;
-    uint32_t nextXid_ = 0x15810001;
+    uint32_t nextXid_ = 0;
     uint32_t pendingXid_ = 0;
     uint32_t lastTxMs_ = 0;
     uint8_t retryCount_ = 0;
+    uint8_t operationRetryCount_ = 0;
 
     // Active Read/Write transaction targets
     uint32_t activeOffset_ = 0;
@@ -138,6 +145,7 @@ private:
     void handleReadDirReply(const uint8_t* payload, size_t len);
     void handleReadReply(const uint8_t* payload, size_t len);
     void handleWriteReply(const uint8_t* payload, size_t len);
+    bool retryIoOrFail(uint32_t errorCode);
 
     static bool hasD81Extension(const char* name);
 };

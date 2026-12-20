@@ -57,6 +57,7 @@ enum class DosOpState : uint8_t {
     SCRATCH_SCAN_DIR,
     SCRATCH_FREE_CHAIN,
     SCRATCH_WRITE_DIR,
+    SCRATCH_VERIFY_DIR,
     RENAME_SCAN_DIR,
     RENAME_WRITE_DIR,
     NEW_WRITE_HEADER,
@@ -87,12 +88,22 @@ public:
 
     void onSectorReadComplete(uint8_t track, uint8_t sector, const uint8_t* data);
     void onSectorWriteComplete(uint8_t track, uint8_t sector);
+    void onStorageError(bool writeOperation);
 
     uint8_t getLastErrorCode() const { return _errCode; }
     const char* getStatusString();
+    bool isReadActiveOnChannel(uint8_t channel) const {
+        return _activeChannel == channel &&
+               (_state == DosOpState::DIR_READ_SECTOR ||
+                _state == DosOpState::LOAD_FIND_DIR ||
+                _state == DosOpState::LOAD_READ_DATA);
+    }
 
     bool isBusy() const {
-        return _state == DosOpState::NEW_WRITE_HEADER ||
+        return _state == DosOpState::MOUNT_READ_HEADER ||
+               _state == DosOpState::MOUNT_READ_BAM1 ||
+               _state == DosOpState::MOUNT_READ_BAM2 ||
+               _state == DosOpState::NEW_WRITE_HEADER ||
                _state == DosOpState::NEW_WRITE_BAM1 ||
                _state == DosOpState::NEW_WRITE_BAM2 ||
                _state == DosOpState::NEW_WRITE_DIR ||
@@ -102,7 +113,11 @@ public:
                _state == DosOpState::SAVE_READ_DIR ||
                _state == DosOpState::SAVE_FLUSH_BAM1 ||
                _state == DosOpState::SAVE_FLUSH_BAM2 ||
+               _state == DosOpState::SCRATCH_SCAN_DIR ||
+               _state == DosOpState::SCRATCH_FREE_CHAIN ||
                _state == DosOpState::SCRATCH_WRITE_DIR ||
+               _state == DosOpState::SCRATCH_VERIFY_DIR ||
+               _state == DosOpState::RENAME_SCAN_DIR ||
                _state == DosOpState::RENAME_WRITE_DIR ||
                _state == DosOpState::DIR_READ_SECTOR ||
                _state == DosOpState::LOAD_FIND_DIR ||
@@ -125,6 +140,8 @@ private:
     uint8_t _workBuf[384]; // 32 bytes per entry, 32 byte footer + 8 entries + 32 byte footer
     uint16_t _workIdx;
     uint16_t _workLen;
+    uint32_t _dirBufferOffset;
+    uint8_t _activeChannel;
 
     CbmParsedFilename _parsedName;
     CbmDirEntry _activeEntry;
@@ -142,6 +159,8 @@ private:
     char _formatDiskId[3];
     uint16_t _scratchedCount;
     bool _dirModified;
+    uint8_t _scratchSlot;
+    bool _scratchWriteRetried;
 
     uint8_t _errCode;
     uint8_t _errTrack;
@@ -155,6 +174,7 @@ private:
     bool _dirSectorInFlight = false;
 
     void flushSaveStaging();
+    void continueScratchScan();
     
     void setError(uint8_t code, uint8_t track = 0, uint8_t sector = 0);
     void parseFilename(const char* raw, CbmParsedFilename& out);

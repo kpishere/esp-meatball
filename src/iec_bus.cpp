@@ -1,33 +1,51 @@
 #include "iec_bus.h"
-
-volatile bool IecBus::_atnPending = false;
-volatile bool IecBus::_resetPending = false;
-
-static volatile uint8_t atnTraceBuf[16];
-static volatile uint8_t atnTraceIdx = 0;
+#include "debug_log.h"
 
 struct IrqLock {
-    IrqLock()  { noInterrupts(); }
-    ~IrqLock() { interrupts(); }
+    uint32_t _savedPs;
+
+    IrqLock() noexcept {
+        // Atomically raise interrupt level to 15 (max mask) and save previous Processor State
+        _savedPs = xt_rsil(15);
+    }
+
+    ~IrqLock() noexcept {
+        // Restore the exact Processor State (and interrupt level) that existed before locking
+        xt_wsr_ps(_savedPs);
+    }
+
+    // Prevent copying or moving so RAII scope lifetime stays strictly bound to the stack
+    IrqLock(const IrqLock&) = delete;
+    IrqLock& operator=(const IrqLock&) = delete;
 };
 
+volatile IecBus::InterruptEvent IecBus::_interruptQueue[IecBus::INTERRUPT_QUEUE_SIZE]{};
+volatile uint8_t IecBus::_interruptQueueHead = 0;
+volatile uint8_t IecBus::_interruptQueueTail = 0;
+volatile bool IecBus::_interruptQueueOverflow = false;
+volatile IecBus::ReceivePhase IecBus::_isrReceivePhase = IecBus::ReceivePhase::Inactive;
+volatile uint8_t IecBus::_isrRxBitCount = 0;
+volatile bool IecBus::_backgroundWorkActive = false;
+volatile bool IecBus::_commandHoldActive = false;
+
 IecBus::IecBus(KernelReactor& reactor, uint8_t deviceId)
-    : _reactor(reactor),
-      _delegate(nullptr),
-      _deviceId(deviceId),
-      _state(IecProtocolState::BUS_IDLE),
-      _isListener(false),
-      _isTalker(false),
-      _currentChannel(0),
-      _lastSecondaryCmd(0),
-      _burstTrack(1),
-      _burstSector(0),
-      _burstRemaining(0),
-      _burstInterleave(1) {}
+    : _reactor(reactor), 
+      _deviceId(deviceId) {}
 
 void IecBus::begin(IecDeviceDelegate* delegate) {
     _delegate = delegate;
+    {
+        IrqLock lck;
+        IecBus::_interruptQueueHead = 0;
+        IecBus::_interruptQueueTail = 0;
+        IecBus::_interruptQueueOverflow = false;
+        IecBus::_isrReceivePhase = ReceivePhase::Inactive;
+        IecBus::_isrRxBitCount = 0;
+        IecBus::_backgroundWorkActive = false;
+        IecBus::_commandHoldActive = false;
+    }
 
+    // 1. Ensure all open-collector pins are strictly released (Hi-Z input, output latch 0)
     pinMode(PIN_IEC_ATN, INPUT_PULLUP);
     pinMode(PIN_IEC_RESET, INPUT_PULLUP);
     pinMode(PIN_IEC_CLK, INPUT_PULLUP);
@@ -38,552 +56,1438 @@ void IecBus::begin(IecDeviceDelegate* delegate) {
     releaseData();
     releaseSrq();
 
-    attachInterrupt(digitalPinToInterrupt(PIN_IEC_ATN), IecBus::onAtnFallingISR, FALLING);
+    // Enter BUS_ERROR_TIMEOUT cleanly: releases lines, starts 10ms cooldown timer,
+    // and lets poll() transition smoothly to BUS_IDLE once isBusClear() is true
+    _state = IecProtocolState::BUS_ERROR_TIMEOUT;
+    this->stateToErrorTimeout();
+
+    // 2. Attach interrupts
+    attachInterrupt(digitalPinToInterrupt(PIN_IEC_ATN), IecBus::onAtnChangeISR, CHANGE);
+    attachInterrupt(digitalPinToInterrupt(PIN_IEC_CLK), IecBus::onClkChangeISR, CHANGE);
     attachInterrupt(digitalPinToInterrupt(PIN_IEC_RESET), IecBus::onResetFallingISR, FALLING);
 }
-
+    
 void IecBus::setDeviceId(uint8_t deviceId) {
     if (deviceId >= 4 && deviceId <= 30) {
         _deviceId = deviceId;
     }
 }
 
-void IRAM_ATTR IecBus::onAtnFallingISR() {
-    if ((GPI & (1U << PIN_IEC_ATN)) == 0) {
-        _atnPending = true;
-        GPOC = (1U << PIN_IEC_DATA); // Drive DATA output register LOW
-        GPES = (1U << PIN_IEC_DATA); // Enable DATA output driver (pull DATA LOW)
+void IRAM_ATTR IecBus::queueInterruptEvent(EventsPending type, bool dataHigh,
+                                           bool readyForData, bool responseDeferred) {
+    uint8_t head = IecBus::_interruptQueueHead;
+    uint8_t next = (head + 1) & (INTERRUPT_QUEUE_SIZE - 1);
+    if (next == IecBus::_interruptQueueTail) {
+        IecBus::_interruptQueueOverflow = true;
+        return;
+    }
+
+    IecBus::_interruptQueue[head].type = type;
+    IecBus::_interruptQueue[head].timestampUs = micros();
+    IecBus::_interruptQueue[head].dataHigh = dataHigh;
+    IecBus::_interruptQueue[head].readyForData = readyForData;
+    IecBus::_interruptQueue[head].responseDeferred = responseDeferred;
+    IecBus::_interruptQueueHead = next;
+}
+
+bool IecBus::takeNextInterruptEvent(InterruptEvent& event) {
+    IrqLock lck;
+    uint8_t tail = IecBus::_interruptQueueTail;
+    if (tail == IecBus::_interruptQueueHead) {
+        return false;
+    }
+
+    event.type = IecBus::_interruptQueue[tail].type;
+    event.timestampUs = IecBus::_interruptQueue[tail].timestampUs;
+    event.dataHigh = IecBus::_interruptQueue[tail].dataHigh;
+    event.readyForData = IecBus::_interruptQueue[tail].readyForData;
+    event.responseDeferred = IecBus::_interruptQueue[tail].responseDeferred;
+    IecBus::_interruptQueueTail = (tail + 1) & (INTERRUPT_QUEUE_SIZE - 1);
+    return true;
+}
+
+bool IecBus::takeInterruptQueueOverflow() {
+    IrqLock lck;
+    if (!IecBus::_interruptQueueOverflow) {
+        return false;
+    }
+
+    IecBus::_interruptQueueOverflow = false;
+    IecBus::_interruptQueueTail = IecBus::_interruptQueueHead;
+    return true;
+}
+
+void IecBus::respondToDeferredReadyForData() {
+    IrqLock lck;
+    IecBus::_isrRxBitCount = 0;
+    IecBus::_isrReceivePhase = ReceivePhase::WaitReadyAck;
+    releaseData();
+}
+
+void IecBus::synchronizeReceivePhase() {
+    IrqLock lck;
+    if (IecBus::_interruptQueueHead != IecBus::_interruptQueueTail ||
+        IecBus::_interruptQueueOverflow) {
+        return;
+    }
+
+    switch (_state) {
+        case IecProtocolState::ATN_ACTIVE_RECV:
+        case IecProtocolState::LISTEN_DATA_LOOP:
+            break;
+        default:
+            IecBus::_isrRxBitCount = 0;
+            IecBus::_isrReceivePhase = ReceivePhase::Inactive;
+            break;
+    }
+}
+
+bool IecBus::isBackgroundWorkSafe() const {
+    switch (_state) {
+        case IecProtocolState::BUS_IDLE:
+        case IecProtocolState::BUS_ERROR_TIMEOUT:
+            return (IecBus::_isrReceivePhase == ReceivePhase::Inactive) ||
+                   ((IecBus::_isrReceivePhase == ReceivePhase::WaitReady) && !readData());
+        case IecProtocolState::ATN_ACTIVE_RECV:
+            return IecBus::_commandHoldActive &&
+                   (IecBus::_isrReceivePhase == ReceivePhase::WaitReady) && !readData();
+        case IecProtocolState::LISTEN_DATA_LOOP:
+            return (IecBus::_isrReceivePhase == ReceivePhase::WaitReady) && !readData();
+        case IecProtocolState::TALK_DATA_LOOP:
+            return _talkSubState == IecTalkSubState::FETCH_NEXT_BYTE;
+        case IecProtocolState::BURST_READ_SECTOR:
+            return _burstReadSubState == IecBurstReadSubState::WAIT_HOST_CLK_TOGGLE &&
+                   _burstSectorBytePos == 0 && _burstReadSectorPtr == nullptr;
+        case IecProtocolState::BURST_WRITE_SECTOR:
+            return _burstWriteSubState == IecBurstWriteSubState::FLUSH_SECTOR_TO_STORAGE;
+        default:
+            return false;
+    }
+}
+
+bool IecBus::tryBeginBackgroundWork() {
+    IrqLock lck;
+    if (IecBus::_backgroundWorkActive || !this->isBackgroundWorkSafe()) {
+        return false;
+    }
+
+    IecBus::_backgroundWorkActive = true;
+    return true;
+}
+
+void IecBus::endBackgroundWork() {
+    IrqLock lck;
+    IecBus::_backgroundWorkActive = false;
+}
+
+void IecBus::holdHostForCommand() {
+    IrqLock lck;
+    IecBus::_commandHoldActive = true;
+    if (IecBus::_isrReceivePhase == ReceivePhase::WaitReady) {
+        pullDataLow();
+    }
+}
+
+void IecBus::releaseHostForCommand() {
+    IrqLock lck;
+    IecBus::_commandHoldActive = false;
+    if (IecBus::_isrReceivePhase == ReceivePhase::WaitReady) {
+        IecBus::_isrRxBitCount = 0;
+        IecBus::_isrReceivePhase = ReceivePhase::WaitReadyAck;
+        releaseData();
+    }
+}
+
+void IRAM_ATTR IecBus::onAtnChangeISR() {
+    if ( readAtn() ) {
+        IecBus::queueInterruptEvent(EventsPending::AttnRising);
+    } else {
+        pullDataLow();
+        IecBus::_isrRxBitCount = 0;
+        IecBus::_isrReceivePhase = ReceivePhase::WaitReady;
+        IecBus::queueInterruptEvent(EventsPending::AttnFalling);
+    }
+}
+
+void IRAM_ATTR IecBus::onClkChangeISR() {
+    if ( readClk() ) {
+        if (IecBus::_isrReceivePhase == ReceivePhase::WaitReady) {
+            bool responseDeferred = IecBus::_backgroundWorkActive || IecBus::_commandHoldActive;
+            if (!responseDeferred) {
+                releaseData();
+                IecBus::_isrReceivePhase = ReceivePhase::WaitReadyAck;
+            }
+            IecBus::queueInterruptEvent(EventsPending::ClkRising, false, true, responseDeferred);
+        } else if (IecBus::_isrReceivePhase == ReceivePhase::WaitDataRising) {
+            bool dataHigh = readData();
+            if (++IecBus::_isrRxBitCount >= 8) {
+                pullDataLow();
+                IecBus::_isrRxBitCount = 0;
+                IecBus::_isrReceivePhase = ReceivePhase::WaitReady;
+            } else {
+                IecBus::_isrReceivePhase = ReceivePhase::WaitDataFalling;
+            }
+            IecBus::queueInterruptEvent(EventsPending::ClkRising, dataHigh);
+        } else {
+            IecBus::queueInterruptEvent(EventsPending::ClkRising, readData());
+        }
+    } else {
+        if (IecBus::_isrReceivePhase == ReceivePhase::WaitReadyAck) {
+            IecBus::_isrRxBitCount = 0;
+            IecBus::_isrReceivePhase = ReceivePhase::WaitDataRising;
+            IecBus::queueInterruptEvent(EventsPending::ClkFalling, false, true);
+        } else {
+            if (IecBus::_isrReceivePhase == ReceivePhase::WaitDataFalling) {
+                IecBus::_isrReceivePhase = ReceivePhase::WaitDataRising;
+            }
+            IecBus::queueInterruptEvent(EventsPending::ClkFalling);
+        }
     }
 }
 
 void IRAM_ATTR IecBus::onResetFallingISR() {
-    _resetPending = true;
-}
-
-bool IecBus::waitForLineState(uint8_t pin, bool targetHigh, uint32_t timeoutUs) {
-    uint32_t start = micros();
-    while ((digitalRead(pin) == HIGH) != targetHigh) {
-        if (pin != PIN_IEC_ATN) {
-            if (!readAtn() && _state != IecProtocolState::ATN_ACTIVE_RECV) {
-                return false;
-            }
-            if (readAtn() && _state == IecProtocolState::ATN_ACTIVE_RECV) {
-                return false;
-            }
-        }
-        if ((uint32_t)(micros() - start) > timeoutUs) {
-            return false;
-        }
-    }
-    return true;
+    IecBus::queueInterruptEvent(EventsPending::ResetFalling);
 }
 
 void IecBus::poll() {
-    if (_resetPending) {
-        _resetPending = false;
-        _isListener = false;
-        _isTalker = false;
-        _burstRemaining = 0;
-        _state = IecProtocolState::BUS_IDLE;
-        releaseClk();
-        releaseData();
-        releaseSrq();
-        _reactor.postEvent(EventType::IEC_RESET_ASSERTED, 0, 0);
-        return;
+    InterruptEvent event{};
+    while (true) {
+        if (this->takeInterruptQueueOverflow()) {
+            _queueOverflowError = true;
+            IecProtocolState pastState = _state;
+            _state = IecProtocolState::BUS_ERROR_TIMEOUT;
+            if (pastState == _state) {
+                this->stateToErrorTimeout();
+            } else {
+                this->handleStateTransition(pastState);
+            }
+        }
+
+        if (!this->takeNextInterruptEvent(event)) {
+            break;
+        }
+
+        IecProtocolState pastState = _state;
+        if (event.type == EventsPending::AttnFalling) {
+            resetActivityTimer(event.timestampUs);
+            _reactor.postEvent(EventType::IEC_ATN_ASSERTED, static_cast<uint8_t>(pastState), 0);
+            _state = IecProtocolState::ATN_ACTIVE_RECV;
+
+            if (pastState == IecProtocolState::ATN_ACTIVE_RECV) {
+                this->stateToActiveRecv();
+                continue;
+            }
+        } else if (event.type == EventsPending::ResetFalling) {
+            resetActivityTimer(event.timestampUs);
+            _reactor.postEvent(EventType::IEC_RESET_ASSERTED, static_cast<uint8_t>(pastState), 0);
+            _isListener = false;
+            _isTalker   = false;
+            for (auto& ch : _channels) {
+                ch.reset();
+            }
+            _state = IecProtocolState::BUS_IDLE;
+            continue;
+        } else {
+            this->evaluateCurrentEvents(event.type, event.timestampUs, event.dataHigh,
+                                        event.readyForData, event.responseDeferred, pastState);
+        }
+
+        if (pastState != _state) {
+            this->handleStateTransition(pastState);
+        }
+        this->synchronizeReceivePhase();
     }
 
-    if (_state != IecProtocolState::ATN_ACTIVE_RECV && (_atnPending || !readAtn())) {
-        _atnPending = false;
-        _isListener = false;
-        _isTalker = false;
-        _burstRemaining = 0; // Abort any active burst on ATN
-        releaseClk();
-        releaseSrq();
-        pullDataLow();
-        _state = IecProtocolState::ATN_ACTIVE_RECV;
-        _reactor.postEvent(EventType::IEC_ATN_ASSERTED, 0, 0);
+    IecProtocolState pastState = _state;
+    this->evaluateCurrentEvents(EventsPending::None, micros(), false, false, false, pastState);
+    if (pastState != _state) {
+        this->handleStateTransition(pastState);
     }
+    this->synchronizeReceivePhase();
+}
 
+void IecBus::evaluateCurrentEvents(EventsPending currentEvent, uint32_t timestampUs, bool dataHigh,
+                                   bool readyForData, bool responseDeferred,
+                                   IecProtocolState& pastState) {
+    // 2. State-specific event evaluation
     switch (_state) {
         case IecProtocolState::BUS_IDLE:
-            if (readAtn() && !_atnPending) {
-                releaseData();
-                releaseClk();
-            }
+            // Waiting for AttnFalling (handled in global check); ignore stray CLK edges
             break;
 
-        case IecProtocolState::ATN_ACTIVE_RECV: {
-            auto exitAtnState = [this]() {
-                _atnPending = false;
+        case IecProtocolState::ATN_ACTIVE_RECV:
+            // C64 is clocking ATN command bytes (LISTEN, TALK, UNLISTEN, UNTALK, SECOND)
+            if (currentEvent == EventsPending::ClkFalling) {
+                resetActivityTimer(timestampUs);
+                if (readyForData) {
+                    _bitCount = 0;
+                    _rxByte = 0;
+                    _waitingForBit0 = false;
+                }
+            }
+            if (currentEvent == EventsPending::ClkRising) {
+                resetActivityTimer(timestampUs);
+                if (readyForData) {
+                    if (IecBus::_commandHoldActive) {
+                        _waitingForBit0 = false;
+                    } else {
+                        if (responseDeferred) {
+                            this->respondToDeferredReadyForData();
+                        }
+                        _waitingForBit0 = true;
+                        _rfdTimestampUs = responseDeferred ? micros() : timestampUs;
+                        _isEoi = false;
+                    }
+                } else if (this->clockInBit(dataHigh)) {
+                    this->decodeAtnCommand();
+                }
+            }
+            if (currentEvent == EventsPending::AttnRising) {
+                resetActivityTimer(timestampUs);
+                pastState = IecProtocolState::ATN_ACTIVE_RECV;
+                // Host released ATN; switch bus role based on decoded ATN command
                 if (_isListener) {
                     _state = IecProtocolState::LISTEN_DATA_LOOP;
                 } else if (_isTalker) {
                     _state = IecProtocolState::TURNAROUND_TO_TALK;
                 } else {
-                    releaseData();
-                    releaseClk();
+                    // UNLISTEN, UNTALK, or addressed to another device ID
                     _state = IecProtocolState::BUS_IDLE;
                 }
-            };
-
-            if (readAtn()) {
-                exitAtnState();
-                break;
-            }
-
-            uint8_t cmdByte = 0;
-            bool eoi = false;
-            _atnPending = false;
-            if (receiveByte(cmdByte, eoi, true)) {
-                handleAtnCommandByte(cmdByte);
-            } 
-            if (readAtn()) {
-                exitAtnState();
             }
             break;
-        }
-    
-        case IecProtocolState::LISTEN_DATA_LOOP: {
-            if (!readAtn()) {
+
+        case IecProtocolState::LISTEN_DATA_LOOP:
+            // Device is receiving normal serial data bytes from the C64
+            // 1. Test for EOI while waiting for the host to acknowledge RFD
+            if (_waitingForBit0 && !_isEoi &&
+                static_cast<int32_t>(timestampUs - _rfdTimestampUs) >= 200) {
+                _isEoi = true;
+
+                // 2. Respond to talker: pulse DATA low for ~60us to acknowledge EOI
                 pullDataLow();
-                _state = IecProtocolState::ATN_ACTIVE_RECV;
-                break;
+                delayMicroseconds(60);
+                releaseData();
             }
-
-            uint8_t dataByte = 0;
-            bool eoi = false;
-            if (receiveByte(dataByte, eoi, false)) {
-                if (_delegate) {
-                    _delegate->onIecWriteByte(_currentChannel, dataByte, eoi);
+            if (currentEvent == EventsPending::ClkFalling) {
+                resetActivityTimer(timestampUs);
+                if (readyForData) {
+                    _bitCount = 0;
+                    _rxByte = 0;
+                    _waitingForBit0 = false;
                 }
-            } else if (!readAtn()) {
-                pullDataLow();
-                _state = IecProtocolState::ATN_ACTIVE_RECV;
             }
-            break;
-        }
-
-        case IecProtocolState::TURNAROUND_TO_TALK: {
-            if (!waitForLineState(PIN_IEC_CLK, true, 5000)) {
-                _state = IecProtocolState::BUS_ERROR_TIMEOUT;
-                break;
-            }
-            releaseData();          // 1. Hand DATA ownership back to C64 first
-            // 3. Explicitly wait for C64 to acknowledge by pulling DATA LOW!
-            if (!waitForLineState(PIN_IEC_DATA, false, 2000)) {
-                _state = IecProtocolState::BUS_ERROR_TIMEOUT;
-                break;
-            }
-            pullClkLow();           // 3. Assert Talker CLK low
-            delayMicroseconds(100); // 4. Standard T_DA turnaround hold (>= 80us)
-            _state = IecProtocolState::TALK_DATA_LOOP;
-            break;
-        }        
-
-        case IecProtocolState::TALK_DATA_LOOP: {
-            while (true) {
-                if (!readAtn()) {
-                    releaseClk();
-                    pullDataLow();
-                    _isTalker = false;
-                    _state = IecProtocolState::ATN_ACTIVE_RECV;
-                    break;
-                }
-
-                uint8_t outByte = 0;
-                bool isEoi = false;
-                IecReadResult res = _delegate
-                                        ? _delegate->onIecReadByte(_currentChannel, outByte, isEoi)
-                                        : IecReadResult::END_OR_ERROR;
-
-                if (res == IecReadResult::WAIT_ASYNC) {
-                    // Hold CLK LOW and return to loop() so Drive1581/NfsClient can fetch the sector
-                    break;
-                }
-
-                if (res == IecReadResult::BYTE_READY) {
-                    if (!sendByte(outByte, isEoi) || isEoi) {
-                        releaseClk();
-                        _isTalker = false;
-                        _state = IecProtocolState::BUS_IDLE;
-                        break;
+            if (currentEvent == EventsPending::ClkRising) {
+                resetActivityTimer(timestampUs);
+                if (readyForData) {
+                    if (IecBus::_commandHoldActive) {
+                        _waitingForBit0 = false;
+                    } else {
+                        if (responseDeferred) {
+                            this->respondToDeferredReadyForData();
+                        }
+                        _waitingForBit0 = true;
+                        _rfdTimestampUs = responseDeferred ? micros() : timestampUs;
+                        _isEoi = false;
                     }
-                    // Continue immediately to the next buffered byte without Wi-Fi/yield jitter!
-                } else {
-                    releaseClk();
-                    _isTalker = false;
-                    _state = IecProtocolState::BUS_IDLE;
-                    break;
+                } else if (this->clockInBit(dataHigh)) {
+                    // 8 bits received: pull DATA low to ACK byte and push to buffer/reactor
+                    EventsPending localEvent = this->completeReceivedByte();
+
+                    // Check if a 1581 burst command (e.g., "U0") just completed on channel 15
+                    if (localEvent == EventsPending::BurstRead) {
+                        pastState = IecProtocolState::LISTEN_DATA_LOOP;
+                        _state = IecProtocolState::BURST_READ_SECTOR;
+                    } else if (localEvent == EventsPending::BurstWrite) {
+                        pastState = IecProtocolState::LISTEN_DATA_LOOP;
+                        _state = IecProtocolState::BURST_WRITE_SECTOR;
+                    }
                 }
             }
-            break;
-        }
-
-        case IecProtocolState::BURST_READ_SECTOR: {
-            if (_burstRemaining == 0 || !_delegate) {
-                releaseSrq();
-                _state = IecProtocolState::BUS_IDLE;
-                break;
-            }
-
-            // Tier 1: Fetch cached/NFS sector from Drive1581 before entering Tier 2 critical section
-            uint8_t burstStatus = 0x00;
-            const uint8_t* sectorPtr = _delegate->onBurstFetchNextSector(burstStatus);
-
-            if (!sectorPtr) {
-                // Sector not ready yet (waiting on async NFS read RPC) — yield to reactor!
-                break;
-            }
-
-            // Tier 2: Blast 256 bytes over SRQ + DATA with interrupts locked
-            if (!burstSendSector(sectorPtr, burstStatus)) {
-                releaseSrq();
-                _burstRemaining = 0;
+            if (IecBus::_commandHoldActive) {
+                resetActivityTimer(timestampUs);
+            } else if (this->hasTimedOut(timestampUs)) {
+                pastState = IecProtocolState::LISTEN_DATA_LOOP;
                 _state = IecProtocolState::BUS_ERROR_TIMEOUT;
-                break;
-            }
-
-            _burstRemaining--;
-            if (_burstRemaining == 0 || burstStatus >= 0x02) {
-                releaseSrq();
-                _state = IecProtocolState::BUS_IDLE;
             }
             break;
-        }
 
-        case IecProtocolState::BURST_WRITE_SECTOR: {
-            if (_burstRemaining == 0 || !_delegate) {
-                releaseSrq();
-                _state = IecProtocolState::BUS_IDLE;
-                break;
-            }
-
-            // Tier 2: Clock in 256 bytes from C128 over CLK + DATA
-            if (!burstReceiveSector(_burstScratch)) {
-                releaseSrq();
-                _burstRemaining = 0;
+        case IecProtocolState::TURNAROUND_TO_TALK:
+            // Wait for C64 to release CLK (ClkRising) and pull DATA low
+            if (currentEvent == EventsPending::ClkRising) {
+                resetActivityTimer(timestampUs);
+                // Host relinquished CLK; device now pulls CLK low and releases DATA
+                pastState = IecProtocolState::TURNAROUND_TO_TALK;
+                _state = IecProtocolState::TALK_DATA_LOOP;
+            } else if (this->hasTimedOut(timestampUs)) {
+                pastState = IecProtocolState::TURNAROUND_TO_TALK;
                 _state = IecProtocolState::BUS_ERROR_TIMEOUT;
-                break;
-            }
-
-            // Tier 1: Commit sector to Drive1581 / NFS and return 1-byte Burst Status
-            uint8_t burstStatus = 0x00;
-            _delegate->onBurstCommitSector(_burstTrack, _burstSector, _burstScratch, burstStatus);
-            burstSendByte(burstStatus);
-
-            // Advance sector with interleave for multi-sector burst writes
-            _burstRemaining--;
-            if (_burstRemaining > 0 && burstStatus < 0x02) {
-                _burstSector = (_burstSector + _burstInterleave) % 40;
-                if (_burstSector == 0) {
-                    _burstTrack++;
-                }
-            } else {
-                releaseSrq();
-                _state = IecProtocolState::BUS_IDLE;
             }
             break;
-        }
+
+        case IecProtocolState::TALK_DATA_LOOP:
+            // Device owns CLK and drives DATA bits; ISR events on CLK are not used here
+            // Advance bit/byte transmission via microsecond non-blocking timer
+            if (this->serviceTalkByteTransfer()) {
+                // Last byte (EOI) acknowledged by host; return to idle
+                _isTalker = false;
+                pastState = IecProtocolState::TALK_DATA_LOOP;
+                _state    = IecProtocolState::BUS_IDLE;
+            } else if (this->hasTimedOut(timestampUs)) {
+                pastState = IecProtocolState::TALK_DATA_LOOP;
+                _state = IecProtocolState::BUS_ERROR_TIMEOUT;
+            }
+            break;
+
+        case IecProtocolState::BURST_READ_SECTOR:
+            // 1581 Fast Serial: Device toggles CLK and shifts 8 bits per byte via SRQ
+            if (this->serviceBurstReadTransfer()) {
+                pastState = IecProtocolState::BURST_READ_SECTOR;
+                _state = IecProtocolState::BUS_IDLE;
+            } else if (this->hasTimedOut(timestampUs)) {
+                pastState = IecProtocolState::BURST_READ_SECTOR;
+                _state = IecProtocolState::BUS_ERROR_TIMEOUT;
+            }
+            break;
+
+        case IecProtocolState::BURST_WRITE_SECTOR:
+            // 1581 Fast Serial: Host toggles CLK/SRQ to send 256-byte sector payload
+            // Drive controls CLK handshake for the 256 payload bytes, then polls CLK for status
+            if (this->serviceBurstWriteTransfer()) {
+                pastState = IecProtocolState::BURST_WRITE_SECTOR;
+                _state = IecProtocolState::BUS_IDLE;
+            } else if ( _state == IecProtocolState::BUS_ERROR_TIMEOUT // serviceBurstWriteTransfer() can set timeout
+                || this->hasTimedOut(timestampUs)
+            ) {
+                pastState = IecProtocolState::BURST_WRITE_SECTOR;
+                _state = IecProtocolState::BUS_ERROR_TIMEOUT;
+            }
+            break;
 
         case IecProtocolState::BUS_ERROR_TIMEOUT:
-        default:
-            releaseClk();
-            releaseData();
-            _isListener = false;
-            _isTalker = false;
-            _state = IecProtocolState::BUS_IDLE;
+            // Hold error state briefly or recover immediately once lines are clear
+            if (this->hasTimedOut(timestampUs) && this->isBusClear()) {
+                _state = IecProtocolState::BUS_IDLE;
+            }
             break;
     }
 }
 
-void IecBus::handleAtnCommandByte(uint8_t cmd) {
-    if (atnTraceIdx < 16) atnTraceBuf[atnTraceIdx++] = cmd;
+void IecBus::handleStateTransition(IecProtocolState pastState) {
+    if (pastState == _state) {
+        return; // Ignore self-transitions unless re-entry logic is required
+    }
+    // Restart counter for activity timeout
+    resetActivityTimer();
 
-    if (cmd == static_cast<uint8_t>(IecAtnCommand::UNLISTEN)) {
+    switch (pastState) {
+        case IecProtocolState::BUS_IDLE:
+            switch (_state) {
+                case IecProtocolState::ATN_ACTIVE_RECV:
+                    this->stateToActiveRecv(); // Pull DATA low to acknowledge ATN
+                    break;
+                case IecProtocolState::BUS_ERROR_TIMEOUT:
+                    this->stateToErrorTimeout();
+                    break;
+                case IecProtocolState::BUS_IDLE: // Case happens on startup
+                    // UNLISTEN, UNTALK, or command addressed to a different device ID
+                    this->stateToBusIdle();
+                    break;
+                default:
+                    // Invalid transition from IDLE (e.g., jumping straight to TALK)
+                    this->handleIllegalTransition(pastState, _state);
+                    break;
+            }
+            break;
+
+        case IecProtocolState::ATN_ACTIVE_RECV:
+            // After ATN releases (goes HIGH), transition depends on the command received
+            switch (_state) {
+                case IecProtocolState::BUS_IDLE:
+                    // UNLISTEN, UNTALK, or command addressed to a different device ID
+                    this->stateToBusIdle();
+                    break;
+                case IecProtocolState::LISTEN_DATA_LOOP:
+                    // Addressed as LISTEN (0x20 + dev) / SECOND (0x60 + sa)
+                    this->stateToListenLoop();
+                    break;
+                case IecProtocolState::TURNAROUND_TO_TALK:
+                    // Addressed as TALK (0x40 + dev) / SECOND (0x60 + sa)
+                    this->stateToTurnaroundTalk();
+                    break;
+                case IecProtocolState::BURST_READ_SECTOR:
+                    // 1581 Burst Read command (U0) received via command channel
+                    this->stateToBurstRead();
+                    break;
+                case IecProtocolState::BURST_WRITE_SECTOR:
+                    // 1581 Burst Write command (U0) received via command channel
+                    this->stateToBurstWrite();
+                    break;
+                case IecProtocolState::BUS_ERROR_TIMEOUT:
+                    this->stateToErrorTimeout();
+                    break;
+                default:
+                    this->handleIllegalTransition(pastState, _state);
+                    break;
+            }
+            break;
+
+        case IecProtocolState::LISTEN_DATA_LOOP:
+            switch (_state) {
+                case IecProtocolState::ATN_ACTIVE_RECV:
+                    // Host pulled ATN low (usually to send UNLISTEN 0x3F)
+                    this->stateToActiveRecv();
+                    break;
+                case IecProtocolState::BUS_IDLE:
+                    // Host released bus or transfer completed cleanly
+                    this->stateToBusIdle();
+                    break;
+                case IecProtocolState::BUS_ERROR_TIMEOUT:
+                    this->stateToErrorTimeout();
+                    break;
+                default:
+                    this->handleIllegalTransition(pastState, _state);
+                    break;
+            }
+            break;
+
+        case IecProtocolState::TURNAROUND_TO_TALK:
+            // Host releases CLK and pulls DATA low; device releases DATA and pulls CLK low
+            switch (_state) {
+                case IecProtocolState::TALK_DATA_LOOP:
+                    // Turnaround handshake complete; device now owns CLK
+                    this->stateToTalkLoop();
+                    break;
+                case IecProtocolState::ATN_ACTIVE_RECV:
+                    // Host aborted turnaround with ATN
+                    this->stateToActiveRecv();
+                    break;
+                case IecProtocolState::BUS_ERROR_TIMEOUT:
+                    this->stateToErrorTimeout();
+                    break;
+                default:
+                    this->handleIllegalTransition(pastState, _state);
+                    break;
+            }
+            break;
+
+        case IecProtocolState::TALK_DATA_LOOP:
+            switch (_state) {
+                case IecProtocolState::ATN_ACTIVE_RECV:
+                    // Host pulled ATN low (usually to send UNTALK 0x5F)
+                    this->stateToActiveRecv();
+                    break;
+                case IecProtocolState::BUS_IDLE:
+                    // EOI acknowledged and talk session ended
+                    this->stateToBusIdle();
+                    break;
+                case IecProtocolState::BUS_ERROR_TIMEOUT:
+                    this->stateToErrorTimeout();
+                    break;
+                default:
+                    this->handleIllegalTransition(pastState, _state);
+                    break;
+            }
+            break;
+
+        case IecProtocolState::BURST_READ_SECTOR:
+            switch (_state) {
+                case IecProtocolState::ATN_ACTIVE_RECV:
+                    // Host asserted ATN to abort or issue next command
+                    this->stateToActiveRecv();
+                    break;
+                case IecProtocolState::BUS_IDLE:
+                    // All requested burst sectors sent; release lines
+                    this->stateToBusIdle();
+                    break;
+                case IecProtocolState::BUS_ERROR_TIMEOUT:
+                    this->stateToErrorTimeout();
+                    break;
+                default:
+                    this->handleIllegalTransition(pastState, _state);
+                    break;
+            }
+            break;
+
+        case IecProtocolState::BURST_WRITE_SECTOR:
+            switch (_state) {
+                case IecProtocolState::ATN_ACTIVE_RECV:
+                    this->stateToActiveRecv();
+                    break;
+                case IecProtocolState::BUS_IDLE:
+                    // Burst sector payload received and status sent
+                    this->stateToBusIdle();
+                    break;
+                case IecProtocolState::BUS_ERROR_TIMEOUT:
+                    this->stateToErrorTimeout();
+                    break;
+                default:
+                    this->handleIllegalTransition(pastState, _state);
+                    break;
+            }
+            break;
+
+        case IecProtocolState::BUS_ERROR_TIMEOUT:
+            switch (_state) {
+                case IecProtocolState::BUS_IDLE:
+                    // Lines released (CLK/DATA/SRQ high) and error cleared
+                    this->stateToBusIdle();
+                    break;
+                case IecProtocolState::ATN_ACTIVE_RECV:
+                    // Host immediately initiated a new ATN command after timeout
+                    this->stateToActiveRecv();
+                    break;
+                default:
+                    this->handleIllegalTransition(pastState, _state);
+                    break;
+            }
+            break;
+    }        
+}
+
+void IecBus::stateToActiveRecv() {
+    _isListener = false;
+    _isTalker = false;
+    releaseClk();
+    releaseSrq();
+    pullDataLow(); // Pull DATA low so the C64 knows a device is listening
+    // Reset ATN bit/byte shift registers and timeout timers here
+}
+
+void IecBus::stateToBurstRead() {
+    // 1. Release all open-collector lines (HIGH) so the C128 controls CLK for handshaking
+    //    and SRQ/DATA are ready for fast serial shifting
+    releaseClk();
+    releaseData();
+    releaseSrq();
+
+    // 2. Capture the initial state of CLK so serviceBurstReadTransfer() detects
+    //    the very first toggle (HIGH->LOW or LOW->HIGH) from the C128
+    _lastHostClkState = readClk();
+
+    // 3. Reset burst read sub-state and byte counters
+    //    Each sector in 1581 burst read consists of 1 status byte + 256 data bytes = 257 bytes
+    _burstReadSubState = IecBurstReadSubState::WAIT_HOST_CLK_TOGGLE;
+    _burstBytesSent    = 0;
+    _burstTotalBytes   = static_cast<uint16_t>(_burstSectorCount) * 257;
+
+    _burstReadSectorPtr  = nullptr; // Points to current 256-byte sector in Drive1581
+    _burstReadStatus     = 0x00;    // Status byte (0x00 = OK, >= 0x02 = DOS error)
+    _burstSectorBytePos  = 0;       // 0 = status byte, 1..256 = sector payload bytes
+
+    // 4. Refresh the state timeout clock and notify the reactor/storage layer
+    this->resetActivityTimer();
+    _reactor.postEvent(EventType::IEC_BURST_READ_STARTED, _burstTrack, _burstSector);
+}
+
+void IecBus::stateToBurstWrite() {
+    // 1. Release all open-collector lines (HIGH) before starting the burst write handshake
+    releaseClk();
+    releaseData();
+    releaseSrq();
+
+    // 2. Capture the physical CLK line state so the first toggle in RECV_SECTOR_BYTE
+    //    is guaranteed to produce an actual edge (HIGH -> LOW)
+    _driveClkHigh = readClk();
+
+    // 3. Reset burst write sub-state, sector buffer index, and status flags
+    _burstWriteSubState = IecBurstWriteSubState::RECV_SECTOR_BYTE;
+    _burstByteIndex     = 0;
+    _burstSectorsDone   = 0;
+    _burstWriteStatus   = 0x00; // Default to 0x00 (OK)
+
+    // 4. Refresh the timeout timer and notify your reactor/storage layer
+    this->resetActivityTimer();
+    _reactor.postEvent(EventType::IEC_BURST_WRITE_STARTED, _burstTrack, _burstSector);
+}
+
+void IecBus::stateToErrorTimeout() {
+    uint32_t errorDetail = _isTalker
+        ? static_cast<uint8_t>(static_cast<uint8_t>(_talkSubState) + 1)
+        : 0;
+    if (_isTalker) {
+        debugLogPrintf("[IEC TALK TIMEOUT] ch=%u acked=%lu substate=%u byte=%02X bit=%u eoi=%u",
+                       static_cast<unsigned>(_currentChannel),
+                       static_cast<unsigned long>(_talkBytesAcknowledged),
+                       static_cast<unsigned>(_talkSubState),
+                       static_cast<unsigned>(_txByte),
+                       static_cast<unsigned>(_txBitIndex),
+                       static_cast<unsigned>(_txIsLastByte));
+    }
+    if (_queueOverflowError) {
+        errorDetail |= 0x100; // High byte distinguishes interrupt-queue overflow.
+    }
+
+    // 1. Release all open-collector lines immediately so the C64/C128 bus is never held down
+    releaseClk();
+    releaseData();
+    releaseSrq();
+
+    // 2. Close the active channel so an aborted DOS read/write cannot block later opens
+    if (_currentChannel < 16 && _channels[_currentChannel].isOpen) {
+        closeChannel(_currentChannel);
+    }
+
+    // 3. Clear active bus role and pending transfer flags
+    _isListener        = false;
+    _isTalker          = false;
+
+    // 4. Reset bit/byte shift registers and sub-state machines to clean defaults
+    _bitCount           = 0;
+    _rxByte             = 0;
+    _waitingForBit0     = false;
+    _isEoi              = false;
+    _talkSubState       = IecTalkSubState::FETCH_NEXT_BYTE;
+    _burstReadSubState  = IecBurstReadSubState::WAIT_HOST_CLK_TOGGLE;
+    _burstWriteSubState = IecBurstWriteSubState::RECV_SECTOR_BYTE;
+
+    // 5. Start the 10ms BUS_ERROR_TIMEOUT cooldown timer before returning to BUS_IDLE
+    this->resetActivityTimer();
+
+    // 6. Notify the reactor/UI/logging layer that an IEC timeout or reset occurred
+    _reactor.postEvent(EventType::IEC_BUS_ERROR, _currentChannel, errorDetail);
+    _queueOverflowError = false;
+}
+
+void IecBus::stateToBusIdle() {
+    // 1. Release all open-collector bus lines so they float HIGH via pull-ups
+    releaseClk();
+    releaseData();
+    releaseSrq();
+
+    // 2. Clear active bus ownership and transient bit/transfer state
+    _isListener        = false;
+    _isTalker          = false;
+    _waitingForBit0    = false;
+    _isEoi             = false;
+    _bitCount          = 0;
+    _rxByte            = 0;
+
+    // 3. Reset sub-state machines so the next session always starts cleanly
+    _talkSubState       = IecTalkSubState::FETCH_NEXT_BYTE;
+    _burstReadSubState  = IecBurstReadSubState::WAIT_HOST_CLK_TOGGLE;
+    _burstWriteSubState = IecBurstWriteSubState::RECV_SECTOR_BYTE;
+
+    // 4. Refresh activity timestamp and notify reactor that the bus is idle
+    this->resetActivityTimer();
+    _reactor.postEvent(EventType::IEC_BUS_IDLE, 0, 0);
+}
+
+void IecBus::stateToListenLoop() {
+    // 1. Release CLK and SRQ so the C64/C128 host owns the clock line
+    //    Keep DATA pulled LOW until the host releases CLK to request data
+    releaseClk();
+    releaseSrq();
+    pullDataLow();
+
+    // 2. Reset bit/byte reception flags so the first byte starts clean
+    _bitCount       = 0;
+    _rxByte         = 0;
+    _isEoi          = false;
+    _waitingForBit0 = false;
+
+    // 3. Refresh timeout clock and notify reactor that listen data reception has started
+    this->resetActivityTimer();
+    _reactor.postEvent(EventType::IEC_LISTEN_STARTED, _currentChannel, 0);
+}
+
+void IecBus::stateToTurnaroundTalk() {
+    // 1. Release all open-collector lines so we don't interfere while the C64
+    //    transitions CLK from LOW -> HIGH and pulls DATA LOW
+    releaseClk();
+    releaseData();
+    releaseSrq();
+
+    // 2. Reset bit/byte state and start the 20ms turnaround timeout clock
+    _bitCount       = 0;
+    _rxByte         = 0;
+    _isEoi          = false;
+    _waitingForBit0 = false;
+
+    this->resetActivityTimer();
+}
+
+void IecBus::handleIllegalTransition(IecProtocolState fromState, IecProtocolState toState) {
+    // 1. Immediately release all lines to prevent bus contention or lockup
+    releaseClk();
+    releaseData();
+    releaseSrq();
+
+    // 2. Pack both state enums into the reactor event payload for debugging
+    uint8_t pastVal = static_cast<uint8_t>(fromState);
+    uint8_t nextVal = static_cast<uint8_t>(toState);
+    _reactor.postEvent(EventType::IEC_ILLEGAL_TRANSITION, pastVal, nextVal);
+
+    // 3. Force the state machine into BUS_ERROR_TIMEOUT and run its cleanup
+    _state = IecProtocolState::BUS_ERROR_TIMEOUT;
+    this->stateToErrorTimeout();
+}
+
+bool IecBus::clockInBit(bool dataHigh) {
+    // Shift the bit into the accumulator (Commodore IEC is LSB-first)
+    _rxByte |= (static_cast<uint8_t>(dataHigh) << _bitCount);
+    _bitCount++;
+
+    // 3. Check if a complete 8-bit byte has arrived
+    if (_bitCount >= 8) {
+        // Immediately acknowledge the received byte by pulling DATA low
+        pullDataLow();
+        return true;
+    }
+
+    return false;
+}
+
+void IecBus::decodeAtnCommand() {
+    uint8_t cmd = _rxByte;
+
+    if (cmd == IecAtnCommand::UNLISTEN) {
+        // UNLISTEN (1-byte command)
+        if (_isListener && _currentChannel < 16) {
+            IecChannel& ch = _channels[_currentChannel];
+            // Fallback for fast-loaders or PRINT#15 routines that omit EOI before UNLISTEN
+            if ((_atnSubCmd == IecAtnCommand::OPEN_BASE && !ch.isOpen && ch.bufferLen > 0) ||
+                (_currentChannel == 15 && ch.bufferLen > 0)) {
+                ch.isOpen = true;
+                this->finalizeOpenOrCommand(_currentChannel);
+            }
+        }
         _isListener = false;
-        return;
-    }
-    if (cmd == static_cast<uint8_t>(IecAtnCommand::UNTALK)) {
+    } else if (cmd == IecAtnCommand::UNTALK) {
+        // UNTALK (1-byte command)
         _isTalker = false;
-        releaseClk();
-        return;
-    }
-
-    uint8_t group = cmd & 0xF0;
-    uint8_t param = cmd & 0x1F;
-
-    if (cmd >= 0x20 && cmd <= 0x3E) {
-        if (param == _deviceId) {
-            _isListener = true;
-            _isTalker = false;
-            pullDataLow();
-        } else {
-            _isListener = false;
-            releaseData();
+    } else if ((cmd & IecAtnCommand::CLOSE_BASE) == IecAtnCommand::LISTEN_BASE) {
+        // LISTEN (0x20..0x3E): check if lower 5 bits match our device ID (e.g., 8)
+        uint8_t targetDev = cmd & 0x1F;
+        _isListener = (targetDev == _deviceId);
+        if (_isListener) {
+            _isTalker = false; // A device cannot listen and talk simultaneously
         }
-        return;
-    }
-
-    if (cmd >= 0x40 && cmd <= 0x5E) {
-        if (param == _deviceId) {
-            _isTalker = true;
+    } else if ((cmd & IecAtnCommand::CLOSE_BASE) == IecAtnCommand::TALK_BASE) {
+        // TALK (0x40..0x5E): check if lower 5 bits match our device ID
+        uint8_t targetDev = cmd & 0x1F;
+        _isTalker = (targetDev == _deviceId);
+        if (_isTalker) {
             _isListener = false;
-            pullDataLow();
-        } else {
-            _isTalker = false;
-            releaseData();
         }
-        return;
-    }
-
-    if (_isListener || _isTalker) {
-        uint8_t channel = cmd & 0x0F;
-        _currentChannel = channel;
-        _lastSecondaryCmd = group;
-
-        if (group == static_cast<uint8_t>(IecAtnCommand::OPEN_BASE)) {
-            if (_delegate) _delegate->onIecOpen(channel);
-        } else if (group == static_cast<uint8_t>(IecAtnCommand::CLOSE_BASE)) {
-            if (_delegate) _delegate->onIecClose(channel);
-        }    
+    } else if ((cmd & IecAtnCommand::OPEN_BASE) == IecAtnCommand::DATA_BASE && (_isListener || _isTalker)) {
+        // SECOND / DATA (0x60..0x6F)
+        _atnSubCmd = IecAtnCommand::DATA_BASE;
+        _currentChannel = cmd & 0x0F;
+        if (_currentChannel == 15) {
+            _channels[15].bufferLen    = 0;
+            _channels[15].nameOrCmd[0] = '\0';
+        }
+    } else if ((cmd & IecAtnCommand::OPEN_BASE) == IecAtnCommand::OPEN_BASE && (_isListener || _isTalker)) {
+        // OPEN (0xF0..0xFF)
+        _atnSubCmd = IecAtnCommand::OPEN_BASE;
+        _currentChannel = cmd & 0x0F;
+        if (_currentChannel < 15 && _channels[_currentChannel].isOpen) {
+            closeChannel(_currentChannel);
+        } else {
+            _channels[_currentChannel].reset();
+        }
+    } else if ((cmd & IecAtnCommand::OPEN_BASE) == IecAtnCommand::CLOSE_BASE && (_isListener || _isTalker)) {
+        // CLOSE (0xE0..0xEF)
+        _atnSubCmd = IecAtnCommand::CLOSE_BASE;
+        _currentChannel = cmd & 0x0F;
+        this->closeChannel(_currentChannel);
+        _isListener = false; // Remain idle when ATN rises
     }
 }
 
-bool IecBus::receiveByte(uint8_t& outByte, bool& outEoi, bool isAtnByte) {
-    outByte = 0;
-    outEoi = false;
-
-    // When ATN just fell, the C64 can take ~15-50us to pull CLK LOW.
-    // Wait for CLK to go LOW first so we don't falsely trigger on the pre-ATN HIGH state!
-    if (isAtnByte) {
-        if (!waitForLineState(PIN_IEC_CLK, false, 2000)) {
-            return false;
+void IecBus::closeChannel(uint8_t channel) {
+    if (channel >= 16) {
+        return; // IEC secondary addresses are strictly 4-bit (0..15)
+    }
+        
+    if (channel == 15) {
+        // Special case: Closing channel 15 (command/status channel)
+        // In Commodore DOS, CLOSE 15 closes ALL open files on the drive (0..14)
+        for (uint8_t ch = 0; ch < 15; ++ch) {
+            if (_channels[ch].isOpen) {
+                _channels[ch].reset();
+                if (_delegate) {
+                    _delegate->onIecClose(ch);
+                }
+                _reactor.postEvent(EventType::IEC_CHANNEL_CLOSED, ch, 0);
+            }
         }
+        _channels[channel].reset();
+        if (_delegate) {
+            _delegate->onIecClose(channel);
+        }
+        _reactor.postEvent(EventType::IEC_CHANNEL_CLOSED, channel, 0);
+        return;
     }
 
-    if (!waitForLineState(PIN_IEC_CLK, true, 50000)) {
-        return false;
+    // Standard data channel (0 = LOAD, 1 = SAVE, 2..14 = general sequential/relative files)
+    if (_channels[channel].isOpen) {
+        _channels[channel].reset();
+        if (_delegate) {
+            _delegate->onIecClose(channel);
+        }
+        _reactor.postEvent(EventType::IEC_CHANNEL_CLOSED, channel, 0);
+    }
+}
+
+EventsPending IecBus::completeReceivedByte() {
+    EventsPending pendingEventType = EventsPending::None;
+    if (_currentChannel >= 16) {
+        return pendingEventType;
     }
 
-    releaseData();
+    IecChannel& ch = _channels[_currentChannel];
 
-    uint32_t eoiStart = micros();
-    while (readClk()) {
-        if (!isAtnByte && !readAtn()) return false;
-        if (isAtnByte && readAtn()) return false;
-        if ((uint32_t)(micros() - eoiStart) > 200) {
-            outEoi = true;
-            pullDataLow();
-            delayMicroseconds(60);
-            releaseData();
-            if (!waitForLineState(PIN_IEC_CLK, false, 10000)) {
+    // Helper lambda: true if channel 15 is currently receiving binary parameters after "U0"
+    auto isBinaryBurstPayload = [&]() -> bool {
+        return (_currentChannel == 15) &&
+               (ch.bufferLen >= 2) &&
+               (ch.nameOrCmd[0] == 'U') &&
+               (ch.nameOrCmd[1] == '0');
+    };
+
+    // Case 1: OPEN subcommand (0xF0) — bytes arriving are the filename or DOS command string
+    if (_atnSubCmd == IecAtnCommand::OPEN_BASE) {
+        if (ch.bufferLen < sizeof(ch.nameOrCmd) - 1) {
+            // Strip trailing CR (0x0D) on channel 15 text commands, but preserve 0x0D
+            // if it is a binary Track 13 / Sector 13 / Count 13 byte in a "U0" burst command
+            bool stripCr = (_currentChannel == 15) && (_rxByte == 0x0D) && !isBinaryBurstPayload();
+            if (!stripCr) {
+                ch.nameOrCmd[ch.bufferLen++] = static_cast<char>(_rxByte);
+                ch.nameOrCmd[ch.bufferLen]   = '\0';
+            }
+        }
+
+        // When EOI arrives (or UNLISTEN follows), the filename/command string is complete
+        if (_isEoi) {
+            ch.isOpen = true;
+            pendingEventType = this->finalizeOpenOrCommand(_currentChannel);
+        }
+        return pendingEventType;
+    }
+
+    // Case 2: Channel 15 direct command without OPEN (e.g., PRINT#15,"I0" or PRINT#15,"U0...")
+    if (_currentChannel == 15) {
+        if (ch.bufferLen < sizeof(ch.nameOrCmd) - 1) {
+            bool stripCr = (_rxByte == 0x0D) && !isBinaryBurstPayload();
+            if (!stripCr) {
+                ch.nameOrCmd[ch.bufferLen++] = static_cast<char>(_rxByte);
+                ch.nameOrCmd[ch.bufferLen]   = '\0';
+            }
+        }
+        if (_isEoi) {
+            pendingEventType = this->finalizeOpenOrCommand(15);
+        }
+        return pendingEventType;
+    }
+
+    // Case 3: Normal data byte for an open file (SAVE or PRINT# on channels 0..14)
+    if (_delegate) {
+        _delegate->onIecWriteByte(_currentChannel, _rxByte, _isEoi);
+    }
+
+    uint16_t payload = static_cast<uint16_t>(_rxByte) | (_isEoi ? 0x0100 : 0x0000);
+    _reactor.postEvent(EventType::IEC_BYTE_RECEIVED, _currentChannel, payload);
+    return pendingEventType;
+}
+
+EventsPending IecBus::finalizeOpenOrCommand(uint8_t channel) {
+    EventsPending pendingEventType = EventsPending::None;
+    if (channel >= 16) {
+        return pendingEventType;
+    }
+
+    IecChannel& ch = _channels[channel];
+
+    // 1. Check for 1581 Burst Utility command ("U0" followed by control byte) on channel 15
+    if (channel == 15 && ch.bufferLen >= 3 && ch.nameOrCmd[0] == 'U' && ch.nameOrCmd[1] == '0') {
+        uint8_t burstCmd = static_cast<uint8_t>(ch.nameOrCmd[2]);
+
+        // Set track/sector/count from 6-byte sector commands, or safe defaults for 3-byte commands
+        if (ch.bufferLen >= 6) {
+            _burstTrack       = static_cast<uint8_t>(ch.nameOrCmd[3]);
+            _burstSector      = static_cast<uint8_t>(ch.nameOrCmd[4]);
+            _burstSectorCount = static_cast<uint8_t>(ch.nameOrCmd[5]);
+            if (_burstSectorCount == 0) {
+                _burstSectorCount = 1;
+            }
+        } else {
+            // 3-byte U0 command (e.g., Inquire/Status): single-packet defaults
+            _burstTrack       = 1;
+            _burstSector      = 0;
+            _burstSectorCount = 1;
+        }
+
+        // Bit 0 of burstCmd determines direction in 1581 burst protocol (0 = Read, 1 = Write)
+        if ((burstCmd & 0x01) == 0) {
+            if (_delegate && _delegate->onBurstPrepareRead(_burstTrack, _burstSector, _burstSectorCount)) {
+                pendingEventType  = EventsPending::BurstRead;
+            }
+        } else {
+            pendingEventType   = EventsPending::BurstWrite;
+        }
+
+        ch.bufferLen    = 0; // Reset command buffer for next DOS command
+        ch.nameOrCmd[0] = '\0';
+        return pendingEventType;
+    }
+
+    // 2. Notify delegate first so Drive1581::onIecOpen() can read ch.nameOrCmd
+    if (_delegate) {
+        _delegate->onIecOpen(channel);
+    }
+
+    // 3. Post reactor event for logging/UI/async hooks
+    _reactor.postEvent(
+        (channel == 15) ? EventType::IEC_CMD_RECEIVED : EventType::IEC_FILE_OPEN,
+        channel,
+        0
+    );
+
+    // 4. Clear channel 15 command buffer after delegate has parsed it
+    if (channel == 15) {
+        ch.bufferLen    = 0;
+        ch.nameOrCmd[0] = '\0';
+    }
+
+    return pendingEventType;
+}
+
+bool IecBus::hasTimedOut() const {
+    return this->hasTimedOut(micros());
+}
+
+bool IecBus::hasTimedOut(uint32_t timestampUs) const {
+    uint32_t timeoutUs = 0;
+
+    switch (_state) {
+        case IecProtocolState::BUS_IDLE:
+            return false; // Never times out while idle
+
+        case IecProtocolState::ATN_ACTIVE_RECV:
+            timeoutUs = 50000;      // 50 ms
+            break;
+
+        case IecProtocolState::LISTEN_DATA_LOOP:
+        case IecProtocolState::TALK_DATA_LOOP:
+            timeoutUs = 2000000;    // 2 seconds (accommodates slow BASIC loops)
+            break;
+
+        case IecProtocolState::TURNAROUND_TO_TALK:
+            timeoutUs = 20000;      // 20 ms
+            break;
+
+        case IecProtocolState::BURST_READ_SECTOR:
+        case IecProtocolState::BURST_WRITE_SECTOR:
+            timeoutUs = 100000;     // 100 ms
+            break;
+
+        case IecProtocolState::BUS_ERROR_TIMEOUT:
+            timeoutUs = 10000;      // 10 ms recovery cooldown
+            break;
+    }
+
+    return static_cast<int32_t>(timestampUs - _stateActivityUs) >=
+           static_cast<int32_t>(timeoutUs);
+}
+
+// ============================================================================
+// Transmit state
+// ============================================================================
+
+bool IecBus::serviceTalkByteTransfer() {
+    uint32_t now = micros();
+    bool dataIsHigh = readData();
+
+    switch (_talkSubState) {
+        case IecTalkSubState::FETCH_NEXT_BYTE: {
+            // 1. Enforce the 80us Talk-Attention Turnaround hold before byte 0
+            if ((now - _talkTimerUs) < 80) {
                 return false;
             }
+
+            // 2. Ask Drive1581 delegate for the next byte
+            IecReadResult readResult = _delegate->onIecReadByte(_currentChannel, _txByte, _txIsLastByte);
+
+            if (readResult == IecReadResult::WAIT_ASYNC) {
+                // Hold DATA low while async storage work is pending so the C64 waits.
+                pullClkLow();
+                pullDataLow();
+                this->resetActivityTimer();
+                return false;
+            }
+
+            if (readResult == IecReadResult::END_OR_ERROR) {
+                // File not found or empty stream: release CLK/DATA immediately so the C64
+                // detects a timeout/abort (?FILE NOT FOUND ERROR) and transition to BUS_IDLE
+                releaseClk();
+                releaseData();
+                _isTalker = false;
+                return true;
+            }
+
+            // BYTE_READY: release CLK high to signal "Ready-to-Send"
+            _txBitIndex = 0;
+            releaseData();
+            releaseClk();
+            _talkSubState = IecTalkSubState::WAIT_FOR_RFD;
+            this->resetActivityTimer();
+            break;
+        }
+        case IecTalkSubState::WAIT_FOR_RFD: {
+            // Wait until C64 releases DATA (HIGH = Ready-For-Data)
+            if (dataIsHigh) {
+                _talkTimerUs = now;
+                if (_txIsLastByte) {
+                    // Must hold CLK high >= 200us to signal EOI to the C64
+                    _talkSubState = IecTalkSubState::EOI_HOLD;
+                } else {
+                    // Normal byte: start clocking bit 0 immediately
+                    _talkSubState = IecTalkSubState::BIT_SETUP;
+                }
+                this->resetActivityTimer();
+            }
+            break;
+        }
+        case IecTalkSubState::EOI_HOLD: {
+            // Hold CLK high for 250us (>200us threshold) so C64 recognizes EOI
+            if ((now - _talkTimerUs) >= 250) {
+                _talkSubState = IecTalkSubState::EOI_WAIT_ACK_LOW;
+            }
+            break;
+        }
+        case IecTalkSubState::EOI_WAIT_ACK_LOW: {
+            // C64 acknowledges EOI by pulling DATA low
+            if (!dataIsHigh) {
+                _talkSubState = IecTalkSubState::EOI_WAIT_ACK_HIGH;
+                this->resetActivityTimer();
+            }
+            break;
+        }
+        case IecTalkSubState::EOI_WAIT_ACK_HIGH: {
+            // C64 finishes EOI ACK by releasing DATA back high
+            if (dataIsHigh) {
+                _talkSubState = IecTalkSubState::BIT_SETUP;
+                this->resetActivityTimer();
+            }
+            break;
+        }
+        case IecTalkSubState::BIT_SETUP: {
+            // For bits 1..7, ensure CLK stayed HIGH for a full 60us on the previous bit
+            // before pulling CLK low again
+            if (_txBitIndex > 0 && (now - _talkTimerUs) < 60) {
+                return false;
+            }
+
+            // Pull CLK low and set DATA to the current bit (LSB first)
+            pullClkLow();
+            if ((_txByte >> _txBitIndex) & 0x01) {
+                releaseData(); // Bit = 1 -> DATA HIGH
+            } else {
+                pullDataLow(); // Bit = 0 -> DATA LOW
+            }
+            _talkTimerUs  = now;
+            _talkSubState = IecTalkSubState::BIT_CLOCK_HIGH;
+            break;
+        }
+        case IecTalkSubState::BIT_CLOCK_HIGH: {
+            // Hold bit setup for ~60us, then release CLK high so C64 samples DATA
+            if ((now - _talkTimerUs) >= 60) {
+                releaseClk();
+                _talkTimerUs = now;
+                _txBitIndex++;
+
+                if (_txBitIndex < 8) {
+                    // Wait ~60us with CLK high before setting up the next bit
+                    // (Handled by checking elapsed time on next entry to BIT_SETUP)
+                    _talkSubState = IecTalkSubState::BIT_SETUP;
+                } else {
+                    // All 8 bits clocked; wait ~60us before ending byte handshake
+                    _talkSubState = IecTalkSubState::BYTE_END_WAIT_ACK;
+                }
+            }
+            break;
+        }
+        case IecTalkSubState::BYTE_END_WAIT_ACK: {
+            // After ~60us hold on bit 7, pull CLK low and release DATA
+            if ((now - _talkTimerUs) >= 60) {
+                pullClkLow();
+                releaseData();
+                _talkSubState = IecTalkSubState::BYTE_END_ACK_LOW;
+            }
+            break;
+        }
+        case IecTalkSubState::BYTE_END_ACK_LOW: {
+            // Sample DATA only after the device has released its final data bit.
+            if (!dataIsHigh) {
+                this->resetActivityTimer();
+                ++_talkBytesAcknowledged;
+                if (_txIsLastByte) {
+                    // EOI byte acknowledged: talk transfer complete
+                    releaseClk();
+                    _talkSubState = IecTalkSubState::FETCH_NEXT_BYTE;
+                    return true;
+                }
+                // Prepare next byte in stream
+                _talkTimerUs  = now;
+                _talkSubState = IecTalkSubState::FETCH_NEXT_BYTE;
+            }
             break;
         }
     }
 
-    for (uint8_t bit = 0; bit < 8; bit++) {
-        if (!waitForLineState(PIN_IEC_CLK, true, 2000)) return false;
-        if (readData()) {
-            outByte |= (1 << bit);
-        }
-        if (!waitForLineState(PIN_IEC_CLK, false, 2000)) return false;
-    }
-
-    pullDataLow();
-    delayMicroseconds(100);
-    // this adds 300us delay
-    //Serial.printf("[IEC RX ch=%u eoi=%d] 0x%02X ('%c')\n", _currentChannel, eoiStart, outByte
-    //    , (outByte >= 32 && outByte < 127) ? outByte : '.');
-    return true;
+    return false; // Transfer still in progress
 }
 
-bool IecBus::sendByte(uint8_t byte, bool isEoi) {
-    releaseClk();
-
-    if (!waitForLineState(PIN_IEC_DATA, true, 50000)) {
-        return false;
-    }
-
-    if (isEoi) {
-        delayMicroseconds(250);
-        if (!waitForLineState(PIN_IEC_DATA, false, 2000)) return false;
-        if (!waitForLineState(PIN_IEC_DATA, true, 2000)) return false;
-    } else {
-        delayMicroseconds(60);
-    }
-
+void IecBus::stateToTalkLoop() {
+    // 1. Complete the IEC Talk-Attention Turnaround handshake:
+    //    Device claims CLK (LOW) and relinquishes DATA (HIGH)
     pullClkLow();
-    delayMicroseconds(40);
+    releaseData();
 
-    { 
-        IrqLock lck;
-        for (uint8_t bit = 0; bit < 8; bit++) {
-            if ((byte >> bit) & 0x01) {
-                releaseData();
-            } else {
-                pullDataLow();
-            }
-            delayMicroseconds(60);
-            releaseClk();
-            delayMicroseconds(60);
-            pullClkLow();
-            releaseData();
-        }
-    }
+    // 2. Reset talker sub-state machine and bit counters
+    _talkSubState = IecTalkSubState::FETCH_NEXT_BYTE;
+    _txByte       = 0;
+    _txBitIndex   = 0;
+    _txIsLastByte = false;
+    _talkBytesAcknowledged = 0;
 
-    if (!waitForLineState(PIN_IEC_DATA, false, 2000)) {
-        return false;
-    }
+    // 3. Enforce the Commodore IEC minimum Talk-Attention Turnaround delay (~80us)
+    //    so the C64 sees CLK low before FETCH_NEXT_BYTE releases CLK for byte 0
+    _talkTimerUs = micros();
+    this->resetActivityTimer();
 
-    delayMicroseconds(100); // Standard T_BB inter-byte hold before next releaseClk()
-    return true;
+    // 4. Optional: Notify reactor that the drive is now actively talking on _secondaryAddr
+    _reactor.postEvent(EventType::IEC_TALK_STARTED, _currentChannel, 0);
 }
 
 // ============================================================================
 // 1581 Burst Mode Entry Points
 // ============================================================================
-void IecBus::startBurstReadTransfer(uint8_t startTrack, uint8_t startSector, uint8_t sectorCount, uint8_t interleave) {
-    _burstTrack = startTrack;
-    _burstSector = startSector;
-    _burstRemaining = sectorCount;
-    _burstInterleave = (interleave == 0) ? 1 : interleave;
-    _isListener = false;
-    _state = IecProtocolState::BURST_READ_SECTOR;
+
+bool IecBus::serviceBurstReadTransfer() {
+    bool currentClkHigh = readClk();
+
+    switch (_burstReadSubState) {
+        case IecBurstReadSubState::WAIT_HOST_CLK_TOGGLE: {
+            // Wait for C128 to toggle CLK to request the next byte
+            if (currentClkHigh != _lastHostClkState) {
+                // 1. At the start of each 257-byte sector frame, ask Drive1581 for the next sector
+                if (_burstSectorBytePos == 0) {
+                    _burstReadSectorPtr = _delegate->onBurstFetchNextSector(_burstReadStatus);
+
+                    // If async NFS read is still in flight, do NOT consume the CLK toggle yet;
+                    // yield and retry on the next poll()
+                    if (_burstReadSectorPtr == nullptr && _burstReadStatus < 0x02) {
+                        return false;
+                    }
+                }
+
+                // 2. Consume the host's CLK toggle and refresh the timeout clock
+                _lastHostClkState = currentClkHigh;
+                this->resetActivityTimer();
+
+                // 3. Select byte 0 (status byte) or bytes 1..256 (sector payload)
+                uint8_t byteToSend = 0;
+                if (_burstSectorBytePos == 0) {
+                    byteToSend = _burstReadStatus;
+                } else {
+                    byteToSend = _burstReadSectorPtr[_burstSectorBytePos - 1];
+                }
+
+                // 4. Shift the byte MSB-first via DATA + SRQ pulses (~24us)
+                this->sendFastSerialByte(byteToSend);
+                _burstSectorBytePos++;
+                _burstBytesSent++;
+
+                // 5. Check for immediate error abort or end of 257-byte sector frame
+                if (_burstSectorBytePos == 1 && _burstReadStatus >= 0x02) {
+                    // 1581 burst protocol: on error (>= 0x02), send ONLY the error status byte and abort
+                    _burstReadSubState = IecBurstReadSubState::TRANSFER_COMPLETE;
+                } else if (_burstSectorBytePos >= 257) {
+                    // Finished 1 status byte + 256 data bytes; reset for next sector
+                    _burstSectorBytePos = 0;
+                    _burstReadSectorPtr = nullptr;
+
+                    if (_burstBytesSent >= _burstTotalBytes) {
+                        _burstReadSubState = IecBurstReadSubState::TRANSFER_COMPLETE;
+                    }
+                }
+            }
+            break;
+        }
+
+        case IecBurstReadSubState::TRANSFER_COMPLETE: {
+            releaseData();
+            releaseSrq();
+            _burstReadSectorPtr = nullptr;
+            _burstSectorBytePos = 0;
+            _burstReadSubState  = IecBurstReadSubState::WAIT_HOST_CLK_TOGGLE;
+            return true;
+        }
+    }
+
+    return false; // Burst transfer still in progress
 }
 
-void IecBus::startBurstWriteTransfer(uint8_t startTrack, uint8_t startSector, uint8_t sectorCount, uint8_t interleave) {
-    _burstTrack = startTrack;
-    _burstSector = startSector;
-    _burstRemaining = sectorCount;
-    _burstInterleave = (interleave == 0) ? 1 : interleave;
-    _isListener = false;
-    _state = IecProtocolState::BURST_WRITE_SECTOR;
+bool IecBus::serviceBurstWriteTransfer() {
+    switch (_burstWriteSubState) {
+        case IecBurstWriteSubState::RECV_SECTOR_BYTE: {
+            // 1. Toggle CLK to signal the C128 that we are ready for the next fast byte
+            _driveClkHigh = !_driveClkHigh;
+            if (_driveClkHigh) {
+                releaseClk();
+            } else {
+                pullClkLow();
+            }
+
+            // 2. Capture the 8 bits shifted out immediately by the C128's 6526 CIA
+            uint8_t rxByte = 0;
+            if (!this->receiveFastSerialByte(rxByte)) {
+                _state = IecProtocolState::BUS_ERROR_TIMEOUT;
+                return false;
+            }
+
+            this->resetActivityTimer();
+            _burstSectorBuf[_burstByteIndex++] = rxByte;
+
+            // 3. Once 256 bytes arrive, flush the full sector to storage
+            if (_burstByteIndex >= 256) {
+                _burstByteIndex = 0;
+                _burstWriteSubState = IecBurstWriteSubState::FLUSH_SECTOR_TO_STORAGE;
+            }
+            break;
+        }
+
+        case IecBurstWriteSubState::FLUSH_SECTOR_TO_STORAGE: {
+            // Commit the 256-byte sector to LittleFS/SD/D81 image
+            // Returns true when storage write completes (non-blocking or synchronous)
+            if (!_delegate->onBurstCommitSector(_burstTrack, _burstSector, _burstSectorBuf, _burstWriteStatus)) {
+                return false; // Wait if async storage write is still busy
+            }
+
+            // Release CLK so the C128 can toggle CLK to request our 1-byte status response
+            releaseClk();
+            _lastHostClkState = readClk();
+            _burstWriteSubState = IecBurstWriteSubState::WAIT_STATUS_CLK_TOGGLE;
+            this->resetActivityTimer();
+            break;
+        }
+
+        case IecBurstWriteSubState::WAIT_STATUS_CLK_TOGGLE: {
+            // Wait for C128 to toggle CLK to read the 1-byte sector write status
+            bool currentClkHigh = readClk();
+            if (currentClkHigh != _lastHostClkState) {
+                _lastHostClkState = currentClkHigh;
+                this->resetActivityTimer();
+
+                // Shift the 1-byte status code back to the C128 over SRQ/DATA
+                this->sendFastSerialByte(_burstWriteStatus);
+                _burstSectorsDone++;
+
+                // Abort immediately on write error or finish if all sectors are written
+                if (_burstWriteStatus >= 0x02 || _burstSectorsDone >= _burstSectorCount) {
+                    _burstWriteSubState = IecBurstWriteSubState::TRANSFER_COMPLETE;
+                } else {
+                    // Advance to next logical sector and prepare for next 256-byte block
+                    _delegate->advanceNextSector(_burstTrack, _burstSector);
+                    _driveClkHigh = readClk();
+                    _burstWriteSubState = IecBurstWriteSubState::RECV_SECTOR_BYTE;
+                }
+            }
+            break;
+        }
+
+        case IecBurstWriteSubState::TRANSFER_COMPLETE:
+            releaseClk();
+            releaseData();
+            releaseSrq();
+            _burstWriteSubState = IecBurstWriteSubState::RECV_SECTOR_BYTE;
+            return true;
+    }
+
+    return false; // Burst write still in progress
 }
 
 // ============================================================================
 // Tier 2: Cycle-Accurate Burst Mode Transfer Primitives (IRAM_ATTR)
 // ============================================================================
-bool IRAM_ATTR IecBus::burstSendByte(uint8_t value) {
-    const uint32_t halfClockCycles = 12 * (F_CPU / 1000000UL); // 12 us (~41 kHz shift rate)
 
-    // Handshake with C128 CIA1 Shift Register via CLK toggle
-    bool initialClk = (GPI & (1 << PIN_IEC_CLK)) != 0;
-    uint32_t waitStart = ESP.getCycleCount();
-    const uint32_t timeoutCycles = 50000UL * (F_CPU / 1000000UL);
+void IRAM_ATTR IecBus::sendFastSerialByte(uint8_t data) {
+    // Calculate cycle counts dynamically for 80MHz or 160MHz ESP8266 clock
+    constexpr uint32_t CYCLES_1US = F_CPU / 1000000UL;
+    constexpr uint32_t HALF_BIT_CYCLES = CYCLES_1US + (CYCLES_1US / 2); // ~1.5us
 
-    while (((GPI & (1 << PIN_IEC_CLK)) != 0) == initialClk) {
-        if ((uint32_t)(ESP.getCycleCount() - waitStart) > timeoutCycles) {
-            return false;
-        }
-        if ((GPI & (1 << PIN_IEC_ATN)) == 0) {
-            return false; // Host asserted ATN abort
-        }
-    }
-
+    // Disable interrupts for the ~24us byte burst so Wi-Fi/ISR jitter cannot stretch SRQ
     {
         IrqLock lck;
-        // Shift out 8 bits MSB-first (C128 CIA1 hardware shift register clocks MSB first!)
-        for (int8_t bit = 7; bit >= 0; bit--) {
-            // Pull SRQ low (falling edge prepares bit)
-            GPES = (1 << PIN_IEC_SRQ);
-            GPOC = (1 << PIN_IEC_SRQ);
 
-            // Set DATA line according to bit
-            if ((value >> bit) & 0x01) {
-                GPEC = (1 << PIN_IEC_DATA); // Release DATA high
+        // 1571/1581 hardware burst shifts MSB first (Bit 7 down to Bit 0)
+        for (int8_t bit = 7; bit >= 0; --bit) {
+            // 1. Put current bit on DATA line while SRQ is still HIGH
+            if ((data >> bit) & 0x01) {
+                releaseData(); // Bit = 1 -> DATA floats HIGH
             } else {
-                GPES = (1 << PIN_IEC_DATA); // Pull DATA low
-                GPOC = (1 << PIN_IEC_DATA);
+                pullDataLow(); // Bit = 0 -> DATA pulled LOW
             }
 
-            uint32_t t0 = ESP.getCycleCount();
-            while ((uint32_t)(ESP.getCycleCount() - t0) < halfClockCycles) {}
+            // 2. Pull SRQ LOW (gives DATA ~1.5us setup time before rising edge)
+            pullSrqLow();
+            uint32_t start = ESP.getCycleCount();
+            while ((ESP.getCycleCount() - start) < HALF_BIT_CYCLES) {
+                // Busy-wait ~1.5us
+            }
 
-            // Release SRQ high (rising edge latches bit into C128 CIA1 SP!)
-            GPEC = (1 << PIN_IEC_SRQ);
-
-            t0 = ESP.getCycleCount();
-            while ((uint32_t)(ESP.getCycleCount() - t0) < halfClockCycles) {}
+            // 3. Release SRQ HIGH -> C128's 6526 CIA latches DATA on this rising edge
+            releaseSrq();
+            start = ESP.getCycleCount();
+            while ((ESP.getCycleCount() - start) < HALF_BIT_CYCLES) {
+                // Hold SRQ HIGH ~1.5us before modifying DATA for the next bit
+            }
         }
 
-        // Leave DATA released high after byte completion
-        GPEC = (1 << PIN_IEC_DATA);
+        // 4. Leave DATA released (HIGH) after bit 0 completes
+        releaseData();
     }
-    return true;
 }
+bool IRAM_ATTR IecBus::receiveFastSerialByte(uint8_t& outByte) {
+    // Ensure our open-collector drivers are released so the C128 owns SRQ and DATA
+    releaseData();
+    releaseSrq();
 
-bool IRAM_ATTR IecBus::burstSendSector(const uint8_t* sectorData, uint8_t burstStatusByte) {
-    // 1. Send 1581 Burst Status byte first (0x00/0x01 = OK, >=0x02 = Error)
-    if (!burstSendByte(burstStatusByte)) {
-        return false;
-    }
+    // Safety timeout (~200us max per byte) so a disconnected/halted C128 never hangs the ESP8266
+    constexpr uint32_t BYTE_TIMEOUT_CYCLES = (F_CPU / 1000000UL) * 200;
+    uint32_t startCycles = ESP.getCycleCount();
 
-    // If status indicates an error (e.g., sector not found), 1581 stops after status byte
-    if (burstStatusByte >= 0x02) {
-        return true;
-    }
+    uint8_t rx = 0;
 
-    // 2. Clock out all 256 bytes of sector payload
-    for (uint16_t i = 0; i < 256; i++) {
-        if (!burstSendByte(sectorData[i])) {
-            return false;
-        }
-    }
+    // Disable interrupts for ~24us so Wi-Fi/GPIO ISRs don't miss a 2us SRQ edge
+    IrqLock lck;
 
-    return true;
-}
-
-bool IRAM_ATTR IecBus::burstReceiveSector(uint8_t* outSectorData) {
-    const uint32_t timeoutCycles = 50000UL * (F_CPU / 1000000UL);
-
-    // Release DATA and SRQ as inputs so C128 CIA1 can drive fast serial clock on SRQ
-    GPEC = (1 << PIN_IEC_DATA);
-    GPEC = (1 << PIN_IEC_SRQ);
-
-    for (uint16_t i = 0; i < 256; i++) {
-        // Toggle/Acknowledge readiness by waiting for C128 CLK handshake edge
-        bool initialClk = (GPI & (1 << PIN_IEC_CLK)) != 0;
-        uint32_t waitStart = ESP.getCycleCount();
-        while (((GPI & (1 << PIN_IEC_CLK)) != 0) == initialClk) {
-            if ((uint32_t)(ESP.getCycleCount() - waitStart) > timeoutCycles) {
-                return false;
-            }
-            if ((GPI & (1 << PIN_IEC_ATN)) == 0) {
-                return false;
+    // C128 6526 CIA shifts MSB first (Bit 7 down to Bit 0)
+    for (int8_t bit = 7; bit >= 0; --bit) {
+        // 1. Wait for SRQ to go LOW (setup phase of the bit)
+        while (readSrq()) {
+            if ((ESP.getCycleCount() - startCycles) > BYTE_TIMEOUT_CYCLES) {
+                interrupts();
+                return false; // Timeout waiting for SRQ falling edge
             }
         }
 
-        uint8_t rxByte = 0;
-        {
-            IrqLock lck;
-
-            // Sample 8 bits MSB-first on each rising edge of SRQ driven by C128 CIA1
-            for (int8_t bit = 7; bit >= 0; bit--) {
-                // Wait for SRQ falling edge
-                waitStart = ESP.getCycleCount();
-                while ((GPI & (1 << PIN_IEC_SRQ)) != 0) {
-                    if ((uint32_t)(ESP.getCycleCount() - waitStart) > timeoutCycles) {
-                        interrupts();
-                        return false;
-                    }
-                }
-                // Wait for SRQ rising edge (data valid)
-                waitStart = ESP.getCycleCount();
-                while ((GPI & (1 << PIN_IEC_SRQ)) == 0) {
-                    if ((uint32_t)(ESP.getCycleCount() - waitStart) > timeoutCycles) {
-                        interrupts();
-                        return false;
-                    }
-                }
-                if ((GPI & (1 << PIN_IEC_DATA)) != 0) {
-                    rxByte |= (1 << bit);
-                }
+        // 2. Wait for SRQ to go HIGH (6526 CIA data is valid on the rising edge of SRQ)
+        while (!readSrq()) {
+            if ((ESP.getCycleCount() - startCycles) > BYTE_TIMEOUT_CYCLES) {
+                interrupts();
+                return false; // Timeout waiting for SRQ rising edge
             }
         }
-        outSectorData[i] = rxByte;
-    }
 
+        // 3. Immediately sample DATA line on the rising edge of SRQ (MSB first)
+        if (readData()) {
+            rx |= (1 << bit);
+        }
+    }
+    outByte = rx;
     return true;
 }

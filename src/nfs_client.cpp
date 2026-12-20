@@ -1,4 +1,5 @@
 #include "nfs_client.h"
+#include "debug_log.h"
 #include <ESP8266WiFi.h>
 #include <cstring>
 
@@ -28,6 +29,7 @@ constexpr uint32_t NFSPROC3_READ    = 6;
 constexpr uint32_t NFSPROC3_WRITE   = 7;
 constexpr uint32_t NFSPROC3_CREATE  = 8;
 constexpr uint32_t NFSPROC3_READDIR = 16;
+constexpr uint32_t D81_DIR_SECTOR_OFFSET = ((40U - 1U) * 40U + 3U) * 256U;
 
 constexpr uint32_t NFS3_OK          = 0;
 constexpr uint32_t FILE_SYNC        = 2;
@@ -35,6 +37,7 @@ constexpr uint32_t CREATE_UNCHECKED = 0;
 
 constexpr uint32_t RPC_TIMEOUT_MS   = 1500;
 constexpr uint8_t  RPC_MAX_RETRIES  = 4;
+constexpr uint8_t  IO_OPERATION_MAX_RETRIES = 1;
 
 namespace {
 
@@ -195,13 +198,37 @@ public:
         return true;
     }
 
-    bool skipWccData() {
+    bool getPostOpAttr(uint64_t& fileId, uint64_t& size,
+                       uint32_t& mtimeSec, uint32_t& mtimeNsec, bool& present) {
+        present = getU32() == 1;
+        if (err_ || !present) return !err_;
+
+        getU32(); // type
+        getU32(); // mode
+        getU32(); // nlink
+        getU32(); // uid
+        getU32(); // gid
+        size = getU64();
+        getU64(); // used
+        getU32(); // rdev major
+        getU32(); // rdev minor
+        getU64(); // fsid
+        fileId = getU64();
+        getU32(); // atime seconds
+        getU32(); // atime nanoseconds
+        mtimeSec = getU32();
+        mtimeNsec = getU32();
+        getU32(); // ctime seconds
+        getU32(); // ctime nanoseconds
+        return !err_;
+    }
+
+    bool getWccPostOpAttr(uint64_t& fileId, uint64_t& size,
+                          uint32_t& mtimeSec, uint32_t& mtimeNsec, bool& present) {
         uint32_t prePresent = getU32();
         if (err_) return false;
-        if (prePresent == 1) {
-            if (!skip(24)) return false; // pre_op_attr: size(8) + mtime(8) + ctime(8)
-        }
-        return skipPostOpAttr();
+        if (prePresent == 1 && !skip(24)) return false;
+        return getPostOpAttr(fileId, size, mtimeSec, mtimeNsec, present);
     }
 
     const uint8_t* currentPtr() const { return buf_ + pos_; }
@@ -228,6 +255,7 @@ bool NfsClient::hasD81Extension(const char* name) {
 }
 
 void NfsClient::begin(const char* serverHost, const char* exportPath, const char* imageName) {
+    nextXid_ = ESP.random();
     memset(serverHost_, 0, sizeof(serverHost_));
     memset(exportPath_, 0, sizeof(exportPath_));
     memset(imageName_, 0, sizeof(imageName_));
@@ -235,8 +263,10 @@ void NfsClient::begin(const char* serverHost, const char* exportPath, const char
     strncpy(exportPath_, exportPath, sizeof(exportPath_) - 1);
     strncpy(imageName_, imageName, sizeof(imageName_) - 1);
 
-    Serial.printf("[NFS] Mounting host='%s' export='%s' img='%s'\n",
+    debugLogPrintf("[NFS] Mounting host='%s' export='%s' img='%s'",
         serverHost_, exportPath_, imageName_);
+    debugLogPrintf("[NFS] RPC XID seed=%08lX",
+                   static_cast<unsigned long>(nextXid_));
 
     mountPort_ = 0;
     nfsPort_ = 0;
@@ -291,6 +321,7 @@ bool NfsClient::readDirAsync(uint64_t cookie) {
     dirEntryCount_ = 0;
     dirEof_ = true;
     retryCount_ = 0;
+    operationRetryCount_ = 0;
     state_ = NfsState::READING_DIR;
     sendReadDirRequest(cookie);
     return true;
@@ -304,6 +335,7 @@ bool NfsClient::readAsync(uint32_t fileOffset, uint32_t length, uint8_t* destBuf
     activeLength_ = length;
     activeReadBuf_ = destBuffer;
     retryCount_ = 0;
+    operationRetryCount_ = 0;
     state_ = NfsState::READING_BLOCK;
     sendReadRequest();
     return true;
@@ -311,13 +343,14 @@ bool NfsClient::readAsync(uint32_t fileOffset, uint32_t length, uint8_t* destBuf
 
 bool NfsClient::writeAsync(uint32_t fileOffset, uint32_t length, const uint8_t* srcBuffer) {
     if (state_ != NfsState::READY || imageFh_.len == 0 || srcBuffer == nullptr) {
-        Serial.printf("[NFS] writeAsync rejected state=%d\n", (int)state_);
+        debugLogPrintf("[NFS] writeAsync rejected state=%d", (int)state_);
         return false;
     }
     activeOffset_ = fileOffset;
     activeLength_ = length;
     activeWriteBuf_ = srcBuffer;
     retryCount_ = 0;
+    operationRetryCount_ = 0;
     state_ = NfsState::WRITING_BLOCK;
     sendWriteRequest();
     return true;
@@ -344,8 +377,14 @@ void NfsClient::tick() {
     uint32_t now = millis();
     if ((now - lastTxMs_) >= RPC_TIMEOUT_MS) {
         if (retryCount_ >= RPC_MAX_RETRIES) {
-            state_ = NfsState::ERROR;
-            reactor_.postEvent(EventType::NFS_ERROR, 0xFF);
+            if (state_ == NfsState::READING_DIR ||
+                state_ == NfsState::READING_BLOCK ||
+                state_ == NfsState::WRITING_BLOCK) {
+                retryIoOrFail(0xFF);
+            } else {
+                state_ = NfsState::ERROR;
+                reactor_.postEvent(EventType::NFS_ERROR, 0xFF);
+            }
             return;
         }
         retryCount_++;
@@ -444,11 +483,23 @@ void NfsClient::sendWriteRequest() {
     pendingXid_ = nextXid_++;
     w.putRpcHeader(pendingXid_, NFS_PROG, NFS_VERS, NFSPROC3_WRITE);
     w.putOpaque(imageFh_.data, imageFh_.len);
+    size_t offsetField = w.size();
     w.putU64(static_cast<uint64_t>(activeOffset_));
     w.putU32(activeLength_);
     w.putU32(FILE_SYNC);
+    size_t dataLengthField = w.size();
     w.putOpaque(activeWriteBuf_, activeLength_);
-    if (w.ok()) transmitPacket(nfsPort_, pkt, w.size());
+    if (w.ok()) {
+        if (activeOffset_ == D81_DIR_SECTOR_OFFSET && activeLength_ > 130) {
+            debugLogPrintf("[NFS WRITE] RPC offset bytes=%02X%02X%02X%02X len=%02X%02X%02X%02X byte130=%02X",
+                           pkt[offsetField + 4], pkt[offsetField + 5],
+                           pkt[offsetField + 6], pkt[offsetField + 7],
+                           pkt[dataLengthField], pkt[dataLengthField + 1],
+                           pkt[dataLengthField + 2], pkt[dataLengthField + 3],
+                           pkt[dataLengthField + 4 + 130]);
+        }
+        transmitPacket(nfsPort_, pkt, w.size());
+    }
 }
 
 void NfsClient::processIncomingPacket(const uint8_t* data, size_t len) {
@@ -459,8 +510,14 @@ void NfsClient::processIncomingPacket(const uint8_t* data, size_t len) {
 
     uint32_t replyStat = r.getU32();
     if (replyStat != MSG_ACCEPTED) {
-        state_ = NfsState::ERROR;
-        reactor_.postEvent(EventType::NFS_ERROR, 10);
+        if (state_ == NfsState::READING_DIR ||
+            state_ == NfsState::READING_BLOCK ||
+            state_ == NfsState::WRITING_BLOCK) {
+            retryIoOrFail(10);
+        } else {
+            state_ = NfsState::ERROR;
+            reactor_.postEvent(EventType::NFS_ERROR, 10);
+        }
         return;
     }
 
@@ -470,8 +527,14 @@ void NfsClient::processIncomingPacket(const uint8_t* data, size_t len) {
 
     uint32_t acceptStat = r.getU32();
     if (!r.ok() || acceptStat != SUCCESS) {
-        state_ = NfsState::ERROR;
-        reactor_.postEvent(EventType::NFS_ERROR, 11);
+        if (state_ == NfsState::READING_DIR ||
+            state_ == NfsState::READING_BLOCK ||
+            state_ == NfsState::WRITING_BLOCK) {
+            retryIoOrFail(11);
+        } else {
+            state_ = NfsState::ERROR;
+            reactor_.postEvent(EventType::NFS_ERROR, 11);
+        }
         return;
     }
 
@@ -555,6 +618,21 @@ void NfsClient::handleLookupReply(const uint8_t* payload, size_t len) {
         return;
     }
 
+    uint64_t fileId = 0;
+    uint64_t size = 0;
+    uint32_t mtimeSec = 0;
+    uint32_t mtimeNsec = 0;
+    bool attrsPresent = false;
+    if (r.getPostOpAttr(fileId, size, mtimeSec, mtimeNsec, attrsPresent) &&
+        attrsPresent) {
+        debugLogPrintf("[NFS LOOKUP] img=%s fhlen=%lu fileid=%llu size=%llu mtime=%lu.%09lu",
+                       imageName_, static_cast<unsigned long>(imageFh_.len),
+                       static_cast<unsigned long long>(fileId),
+                       static_cast<unsigned long long>(size),
+                       static_cast<unsigned long>(mtimeSec),
+                       static_cast<unsigned long>(mtimeNsec));
+    }
+
     retryCount_ = 0;
     state_ = NfsState::READY;
     reactor_.postEvent(EventType::NFS_MOUNTED, 1);
@@ -594,30 +672,38 @@ void NfsClient::handleReadDirReply(const uint8_t* payload, size_t len) {
     XdrReader r(payload, len);
     uint32_t status = r.getU32();
     if (!r.ok() || status != NFS3_OK) {
-        state_ = NfsState::READY;
-        reactor_.postEvent(EventType::NFS_ERROR, static_cast<uint16_t>(status));
+        retryIoOrFail(r.ok() ? status : 0xFE);
         return;
     }
 
     // READDIR3resok: post_op_attr dir_attributes, cookieverf3 (8 bytes), dirlist3 reply
-    if (!r.skipPostOpAttr() || !r.getFixed(dirCookieVerf_, 8)) {
-        state_ = NfsState::ERROR;
-        reactor_.postEvent(EventType::NFS_ERROR, 40);
+    uint8_t replyCookieVerf[sizeof(dirCookieVerf_)];
+    if (!r.skipPostOpAttr() || !r.getFixed(replyCookieVerf, sizeof(replyCookieVerf))) {
+        retryIoOrFail(40);
         return;
     }
 
     dirEntryCount_ = 0;
-    while (r.ok()) {
+    while (true) {
         uint32_t valueFollows = r.getU32();
+        if (!r.ok()) {
+            retryIoOrFail(41);
+            return;
+        }
         if (valueFollows == 0) {
             break;
         }
         r.getU64(); // fileid3 (8 bytes)
         char entryName[48];
-        if (!r.getString(entryName, sizeof(entryName))) {
-            break;
+        if (!r.ok() || !r.getString(entryName, sizeof(entryName))) {
+            retryIoOrFail(41);
+            return;
         }
         uint64_t cookie = r.getU64();
+        if (!r.ok()) {
+            retryIoOrFail(41);
+            return;
+        }
         nextDirCookie_ = cookie;
 
         // Filter out "." and ".." and collect directory entries
@@ -632,9 +718,15 @@ void NfsClient::handleReadDirReply(const uint8_t* payload, size_t len) {
     }
 
     uint32_t eofFlag = r.getU32();
+    if (!r.ok()) {
+        retryIoOrFail(41);
+        return;
+    }
     dirEof_ = (eofFlag != 0);
 
+    memcpy(dirCookieVerf_, replyCookieVerf, sizeof(dirCookieVerf_));
     retryCount_ = 0;
+    operationRetryCount_ = 0;
     state_ = NfsState::READY;
     reactor_.postEvent(EventType::NFS_DIR_LISTED, dirEntryCount_);
 }
@@ -643,14 +735,12 @@ void NfsClient::handleReadReply(const uint8_t* payload, size_t len) {
     XdrReader r(payload, len);
     uint32_t status = r.getU32();
     if (!r.ok() || status != NFS3_OK) {
-        state_ = NfsState::READY;
-        reactor_.postEvent(EventType::NFS_ERROR, static_cast<uint16_t>(status));
+        retryIoOrFail(r.ok() ? status : 0xFE);
         return;
     }
 
     if (!r.skipPostOpAttr()) {
-        state_ = NfsState::ERROR;
-        reactor_.postEvent(EventType::NFS_ERROR, 30);
+        retryIoOrFail(30);
         return;
     }
 
@@ -658,8 +748,7 @@ void NfsClient::handleReadReply(const uint8_t* payload, size_t len) {
     r.getU32(); // eof flag
     uint32_t dataLen = r.getU32();
     if (!r.ok() || r.remaining() < dataLen || activeReadBuf_ == nullptr) {
-        state_ = NfsState::ERROR;
-        reactor_.postEvent(EventType::NFS_ERROR, 31);
+        retryIoOrFail(31);
         return;
     }
 
@@ -670,6 +759,7 @@ void NfsClient::handleReadReply(const uint8_t* payload, size_t len) {
     }
 
     state_ = NfsState::READY;
+    operationRetryCount_ = 0;
     reactor_.postEvent(EventType::NFS_SECTOR_READY, static_cast<uint16_t>(count));
 }
 
@@ -677,27 +767,82 @@ void NfsClient::handleWriteReply(const uint8_t* payload, size_t len) {
     XdrReader r(payload, len);
     uint32_t status = r.getU32();
     if (!r.ok() || status != NFS3_OK) {
-        state_ = NfsState::READY;
-        reactor_.postEvent(EventType::NFS_ERROR, static_cast<uint16_t>(status));
+        retryIoOrFail(r.ok() ? status : 0xFE);
         return;
     }
 
-    if (!r.skipWccData()) {
-        state_ = NfsState::ERROR;
-        reactor_.postEvent(EventType::NFS_ERROR, 32);
+    uint64_t fileId = 0;
+    uint64_t size = 0;
+    uint32_t mtimeSec = 0;
+    uint32_t mtimeNsec = 0;
+    bool attrsPresent = false;
+    if (!r.getWccPostOpAttr(fileId, size, mtimeSec, mtimeNsec, attrsPresent)) {
+        retryIoOrFail(32);
         return;
     }
 
     uint32_t writtenCount = r.getU32();
-    r.getU32(); // committed (FILE_SYNC)
+    uint32_t committed = r.getU32();
     r.skip(8);  // writeverf3 (8 bytes)
 
     if (!r.ok() || writtenCount < activeLength_) {
-        state_ = NfsState::ERROR;
-        reactor_.postEvent(EventType::NFS_ERROR, 33);
+        retryIoOrFail(33);
         return;
     }
 
+    if (activeOffset_ == D81_DIR_SECTOR_OFFSET) {
+        debugLogPrintf("[NFS WRITE] dir reply count=%lu committed=%lu attrs=%u fileid=%llu size=%llu mtime=%lu.%09lu",
+                       static_cast<unsigned long>(writtenCount),
+                       static_cast<unsigned long>(committed),
+                       static_cast<unsigned>(attrsPresent),
+                       static_cast<unsigned long long>(fileId),
+                       static_cast<unsigned long long>(size),
+                       static_cast<unsigned long>(mtimeSec),
+                       static_cast<unsigned long>(mtimeNsec));
+    }
+
     state_ = NfsState::READY;
+    operationRetryCount_ = 0;
     reactor_.postEvent(EventType::NFS_SECTOR_WRITTEN, static_cast<uint16_t>(writtenCount));
+}
+
+bool NfsClient::retryIoOrFail(uint32_t errorCode) {
+    if (operationRetryCount_ < IO_OPERATION_MAX_RETRIES) {
+        ++operationRetryCount_;
+        retryCount_ = 0;
+        switch (state_) {
+            case NfsState::READING_DIR:
+                sendReadDirRequest(activeDirCookie_);
+                return true;
+            case NfsState::READING_BLOCK:
+                sendReadRequest();
+                return true;
+            case NfsState::WRITING_BLOCK:
+                sendWriteRequest();
+                return true;
+            default:
+                break;
+        }
+    }
+
+    NfsIoOperation operation;
+    switch (state_) {
+        case NfsState::READING_DIR:
+            operation = NfsIoOperation::DIRECTORY_READ;
+            break;
+        case NfsState::READING_BLOCK:
+            operation = NfsIoOperation::SECTOR_READ;
+            break;
+        case NfsState::WRITING_BLOCK:
+            operation = NfsIoOperation::SECTOR_WRITE;
+            break;
+        default:
+            return false;
+    }
+
+    state_ = NfsState::READY;
+    pendingXid_ = nextXid_++;
+    reactor_.postEvent(EventType::NFS_IO_FAILED,
+                       static_cast<uint32_t>(operation), errorCode);
+    return false;
 }
