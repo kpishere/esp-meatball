@@ -1097,8 +1097,9 @@ bool IecBus::serviceTalkByteTransfer() {
             IecReadResult readResult = _delegate->onIecReadByte(_currentChannel, _txByte, _txIsLastByte);
 
             if (readResult == IecReadResult::WAIT_ASYNC) {
-                // Async NFS read in flight: keep CLK held LOW to pause the C64
-                // and refresh activity timer so network latency doesn't trip hasTimedOut()
+                // Hold DATA low while async storage work is pending so the C64 waits.
+                pullClkLow();
+                pullDataLow();
                 this->resetActivityTimer();
                 return false;
             }
@@ -1114,6 +1115,7 @@ bool IecBus::serviceTalkByteTransfer() {
 
             // BYTE_READY: release CLK high to signal "Ready-to-Send"
             _txBitIndex = 0;
+            releaseData();
             releaseClk();
             _talkSubState = IecTalkSubState::WAIT_FOR_RFD;
             this->resetActivityTimer();
