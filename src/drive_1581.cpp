@@ -739,7 +739,7 @@ void Drive1581::startNewD81Provisioning(const char* args) {
 
 void Drive1581::advanceNewD81Provisioning() {
     // Expand the newly created .D81 file to full 819,200 bytes (3,200 sectors)
-    // in 512-byte chunks before formatting Track 40 header/BAM.
+    // in 256-byte writes before formatting Track 40 header/BAM.
     if (provOffset_ < D81_TOTAL_BYTES) {
         if (!nfsClient_.writeAsync(provOffset_, sizeof(zeroChunk_), zeroChunk_)) {
             provState_ = ImageProvisionState::IDLE;

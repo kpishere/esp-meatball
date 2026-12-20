@@ -87,7 +87,7 @@ private:
     uint32_t provOffset_ = 0;
     char provDiskName_[17] = {0};
     char provDiskId_[3] = {'8', '1', '\0'};
-    uint8_t zeroChunk_[512] = {0};
+    uint8_t zeroChunk_[256] = {0};
 
     // Raw 256-byte sector I/O staging buffer
     uint8_t sectorBuf_[256] = {0};
