@@ -523,6 +523,7 @@ bool CbmDos1581::executeDosCommand(const char *cmd)
         _scratchedCount = 0;
         _dirModified = false;
         _scratchSlot = 0;
+        _scratchWriteRetried = false;
         _curTrack = 40;
         _curSector = 3;
         _state = DosOpState::SCRATCH_SCAN_DIR;
@@ -1016,6 +1017,53 @@ void CbmDos1581::onSectorReadComplete(uint8_t track, uint8_t sector, const uint8
             break;
         }
 
+        case DosOpState::SCRATCH_VERIFY_DIR:
+        {
+            if (memcmp(data, _workBuf, 256) != 0)
+            {
+                uint16_t offset = 0;
+                while (offset < 256 && data[offset] == _workBuf[offset])
+                {
+                    offset++;
+                }
+
+                debugLogPrintf("[DOS SCRATCH] verify mismatch at offset=%u expected=%02X actual=%02X",
+                               static_cast<unsigned>(offset),
+                               static_cast<unsigned>(_workBuf[offset]),
+                               static_cast<unsigned>(data[offset]));
+                if (!_scratchWriteRetried)
+                {
+                    _scratchWriteRetried = true;
+                    _state = DosOpState::SCRATCH_WRITE_DIR;
+                    _storage->requestSectorWrite(_curTrack, _curSector, _workBuf);
+                }
+                else
+                {
+                    setError(25, _curTrack, _curSector);
+                    flushDirtyBamOrIdle();
+                }
+                break;
+            }
+
+            debugLogPrintf("[DOS SCRATCH] directory T=%u S=%u read-back verified",
+                           static_cast<unsigned>(_curTrack),
+                           static_cast<unsigned>(_curSector));
+            _scratchWriteRetried = false;
+            if (_nextTrack != 0)
+            {
+                _curTrack = _nextTrack;
+                _curSector = _nextSector;
+                _state = DosOpState::SCRATCH_SCAN_DIR;
+                _storage->requestSectorRead(_curTrack, _curSector);
+            }
+            else
+            {
+                setError(1, _scratchedCount, 0);
+                flushDirtyBamOrIdle();
+            }
+            break;
+        }
+
         // --- RENAME (R0:NEW=OLD) ---
         case DosOpState::RENAME_SCAN_DIR:
         {
@@ -1154,7 +1202,16 @@ void CbmDos1581::continueScratchScan()
 
         char candidate[17];
         extractPetsciiName(&entry[5], candidate);
-        if (!matchWildcard(_targetPattern, candidate))
+        bool matches = matchWildcard(_targetPattern, candidate);
+        if (!matches && (entry[2] & 0x07) == 2)
+        {
+            char candidateWithType[21];
+            size_t candidateLen = strlen(candidate);
+            memcpy(candidateWithType, candidate, candidateLen);
+            memcpy(candidateWithType + candidateLen, ".PRG", 5);
+            matches = matchWildcard(_targetPattern, candidateWithType);
+        }
+        if (!matches)
         {
             continue;
         }
@@ -1242,21 +1299,11 @@ void CbmDos1581::onSectorWriteComplete(uint8_t track, uint8_t sector)
             break;
 
         case DosOpState::SCRATCH_WRITE_DIR:
-            debugLogPrintf("[DOS SCRATCH] directory T=%u S=%u write complete; scratched=%u",
+            debugLogPrintf("[DOS SCRATCH] directory T=%u S=%u write complete; verifying",
                            static_cast<unsigned>(track), static_cast<unsigned>(sector),
                            static_cast<unsigned>(_scratchedCount));
-            if (_nextTrack != 0)
-            {
-                _curTrack = _nextTrack;
-                _curSector = _nextSector;
-                _state = DosOpState::SCRATCH_SCAN_DIR;
-                _storage->requestSectorRead(_curTrack, _curSector);
-            }
-            else
-            {
-                setError(1, _scratchedCount, 0);
-                flushDirtyBamOrIdle();
-            }
+            _state = DosOpState::SCRATCH_VERIFY_DIR;
+            _storage->requestSectorRead(_curTrack, _curSector);
             break;
 
         case DosOpState::RENAME_WRITE_DIR:

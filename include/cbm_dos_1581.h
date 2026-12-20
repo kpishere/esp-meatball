@@ -57,6 +57,7 @@ enum class DosOpState : uint8_t {
     SCRATCH_SCAN_DIR,
     SCRATCH_FREE_CHAIN,
     SCRATCH_WRITE_DIR,
+    SCRATCH_VERIFY_DIR,
     RENAME_SCAN_DIR,
     RENAME_WRITE_DIR,
     NEW_WRITE_HEADER,
@@ -115,6 +116,7 @@ public:
                _state == DosOpState::SCRATCH_SCAN_DIR ||
                _state == DosOpState::SCRATCH_FREE_CHAIN ||
                _state == DosOpState::SCRATCH_WRITE_DIR ||
+               _state == DosOpState::SCRATCH_VERIFY_DIR ||
                _state == DosOpState::RENAME_WRITE_DIR ||
                _state == DosOpState::DIR_READ_SECTOR ||
                _state == DosOpState::LOAD_FIND_DIR ||
@@ -157,6 +159,7 @@ private:
     uint16_t _scratchedCount;
     bool _dirModified;
     uint8_t _scratchSlot;
+    bool _scratchWriteRetried;
 
     uint8_t _errCode;
     uint8_t _errTrack;
