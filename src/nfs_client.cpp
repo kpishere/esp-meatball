@@ -198,13 +198,37 @@ public:
         return true;
     }
 
-    bool skipWccData() {
+    bool getPostOpAttr(uint64_t& fileId, uint64_t& size,
+                       uint32_t& mtimeSec, uint32_t& mtimeNsec, bool& present) {
+        present = getU32() == 1;
+        if (err_ || !present) return !err_;
+
+        getU32(); // type
+        getU32(); // mode
+        getU32(); // nlink
+        getU32(); // uid
+        getU32(); // gid
+        size = getU64();
+        getU64(); // used
+        getU32(); // rdev major
+        getU32(); // rdev minor
+        getU64(); // fsid
+        fileId = getU64();
+        getU32(); // atime seconds
+        getU32(); // atime nanoseconds
+        mtimeSec = getU32();
+        mtimeNsec = getU32();
+        getU32(); // ctime seconds
+        getU32(); // ctime nanoseconds
+        return !err_;
+    }
+
+    bool getWccPostOpAttr(uint64_t& fileId, uint64_t& size,
+                          uint32_t& mtimeSec, uint32_t& mtimeNsec, bool& present) {
         uint32_t prePresent = getU32();
         if (err_) return false;
-        if (prePresent == 1) {
-            if (!skip(24)) return false; // pre_op_attr: size(8) + mtime(8) + ctime(8)
-        }
-        return skipPostOpAttr();
+        if (prePresent == 1 && !skip(24)) return false;
+        return getPostOpAttr(fileId, size, mtimeSec, mtimeNsec, present);
     }
 
     const uint8_t* currentPtr() const { return buf_ + pos_; }
@@ -591,6 +615,21 @@ void NfsClient::handleLookupReply(const uint8_t* payload, size_t len) {
         return;
     }
 
+    uint64_t fileId = 0;
+    uint64_t size = 0;
+    uint32_t mtimeSec = 0;
+    uint32_t mtimeNsec = 0;
+    bool attrsPresent = false;
+    if (r.getPostOpAttr(fileId, size, mtimeSec, mtimeNsec, attrsPresent) &&
+        attrsPresent) {
+        debugLogPrintf("[NFS LOOKUP] img=%s fhlen=%lu fileid=%llu size=%llu mtime=%lu.%09lu",
+                       imageName_, static_cast<unsigned long>(imageFh_.len),
+                       static_cast<unsigned long long>(fileId),
+                       static_cast<unsigned long long>(size),
+                       static_cast<unsigned long>(mtimeSec),
+                       static_cast<unsigned long>(mtimeNsec));
+    }
+
     retryCount_ = 0;
     state_ = NfsState::READY;
     reactor_.postEvent(EventType::NFS_MOUNTED, 1);
@@ -729,7 +768,12 @@ void NfsClient::handleWriteReply(const uint8_t* payload, size_t len) {
         return;
     }
 
-    if (!r.skipWccData()) {
+    uint64_t fileId = 0;
+    uint64_t size = 0;
+    uint32_t mtimeSec = 0;
+    uint32_t mtimeNsec = 0;
+    bool attrsPresent = false;
+    if (!r.getWccPostOpAttr(fileId, size, mtimeSec, mtimeNsec, attrsPresent)) {
         retryIoOrFail(32);
         return;
     }
@@ -744,9 +788,14 @@ void NfsClient::handleWriteReply(const uint8_t* payload, size_t len) {
     }
 
     if (activeOffset_ == D81_DIR_SECTOR_OFFSET) {
-        debugLogPrintf("[NFS WRITE] dir reply count=%lu committed=%lu",
+        debugLogPrintf("[NFS WRITE] dir reply count=%lu committed=%lu attrs=%u fileid=%llu size=%llu mtime=%lu.%09lu",
                        static_cast<unsigned long>(writtenCount),
-                       static_cast<unsigned long>(committed));
+                       static_cast<unsigned long>(committed),
+                       static_cast<unsigned>(attrsPresent),
+                       static_cast<unsigned long long>(fileId),
+                       static_cast<unsigned long long>(size),
+                       static_cast<unsigned long>(mtimeSec),
+                       static_cast<unsigned long>(mtimeNsec));
     }
 
     state_ = NfsState::READY;
