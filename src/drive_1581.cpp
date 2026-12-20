@@ -342,7 +342,7 @@ void Drive1581::handleReactorEvent(const ReactorEvent& ev) {
                 burstSectorReady_    = true;
             } else {
                 dos_.onSectorWriteComplete(activeTrack_, activeSector_);
-                if (provState_ == ImageProvisionState::FORMATTING_1581 && dos_.isSystemMounted()) {
+                if (provState_ == ImageProvisionState::FORMATTING_1581 && !dos_.isBusy()) {
                     provState_ = ImageProvisionState::IDLE;
                     saveConfig();
                     setStatus(0, "D81 CREATED");
