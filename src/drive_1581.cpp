@@ -346,6 +346,10 @@ void Drive1581::handleReactorEvent(const ReactorEvent& ev) {
                     provState_ = ImageProvisionState::IDLE;
                     saveConfig();
                     setStatus(0, "D81 CREATED");
+                    if (nfsCommandAwaitingResult_) {
+                        nfsCommandAwaitingResult_ = false;
+                        iecBus_.releaseHostForCommand();
+                    }
                 }
             }
             break;
@@ -378,6 +382,10 @@ void Drive1581::handleReactorEvent(const ReactorEvent& ev) {
                 setStatus(74, writeOperation ? "NFS WRITE FAILED" : "NFS READ FAILED",
                           activeTrack_, activeSector_);
             }
+            if (nfsCommandAwaitingResult_) {
+                nfsCommandAwaitingResult_ = false;
+                iecBus_.releaseHostForCommand();
+            }
             break;
 
         case EventType::NFS_ERROR:
@@ -387,6 +395,10 @@ void Drive1581::handleReactorEvent(const ReactorEvent& ev) {
             burstLastError_      = 0x0F; // Drive not ready
             provState_           = ImageProvisionState::IDLE;
             setStatus(74, "DRIVE NOT READY", 0, static_cast<uint8_t>(ev.arg1));
+            if (nfsCommandAwaitingResult_) {
+                nfsCommandAwaitingResult_ = false;
+                iecBus_.releaseHostForCommand();
+            }
             break;
 
         default:
@@ -721,6 +733,7 @@ void Drive1581::startNewD81Provisioning(const char* args) {
         setStatus(74, "DRIVE NOT READY");
         return;
     }
+    nfsCommandAwaitingResult_ = true;
     setStatus(0, "CREATING D81");
 }
 
@@ -731,6 +744,10 @@ void Drive1581::advanceNewD81Provisioning() {
         if (!nfsClient_.writeAsync(provOffset_, sizeof(zeroChunk_), zeroChunk_)) {
             provState_ = ImageProvisionState::IDLE;
             setStatus(74, "DRIVE NOT READY");
+            if (nfsCommandAwaitingResult_) {
+                nfsCommandAwaitingResult_ = false;
+                iecBus_.releaseHostForCommand();
+            }
         }
         return;
     }
