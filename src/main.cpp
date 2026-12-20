@@ -78,7 +78,7 @@ static void dispatchReactorEvent(const ReactorEvent& ev, void* ctx) {
         ev.type == EventType::NFS_IO_FAILED ||
         ev.type == EventType::NFS_ERROR);
 
-    if ((drive != nullptr /* && drive->config().debugLogging */) || isErrorEvent) {
+    if ((drive != nullptr && drive->config().debugLogging ) || isErrorEvent) {
         eventLogger.onEvent(ev);
     }
     
