@@ -806,6 +806,8 @@ void CbmDos1581::onSectorReadComplete(uint8_t track, uint8_t sector, const uint8
                 if ((entry[2] & 0x07) != 0) {
                     char candidate[17];
                     extractPetsciiName(&entry[5], candidate);
+                    debugLogPrintf("[DIR ENTRY] type=%02X name='%s'",
+                                   static_cast<unsigned>(entry[2]), candidate);
                     if (matchWildcard(_parsedName.name, candidate)) {
                         buildDirectoryEntryLine(entry);
                     }
@@ -1240,6 +1242,9 @@ void CbmDos1581::onSectorWriteComplete(uint8_t track, uint8_t sector)
             break;
 
         case DosOpState::SCRATCH_WRITE_DIR:
+            debugLogPrintf("[DOS SCRATCH] directory T=%u S=%u write complete; scratched=%u",
+                           static_cast<unsigned>(track), static_cast<unsigned>(sector),
+                           static_cast<unsigned>(_scratchedCount));
             if (_nextTrack != 0)
             {
                 _curTrack = _nextTrack;
