@@ -263,6 +263,7 @@ private:
     // Tx substate
     IecTalkSubState _talkSubState = IecTalkSubState::FETCH_NEXT_BYTE;
     uint32_t _talkTimerUs         = 0;
+    uint32_t _talkBytesAcknowledged = 0;
     uint8_t  _txByte              = 0;
     uint8_t  _txBitIndex          = 0;
     bool     _txIsLastByte        = false;

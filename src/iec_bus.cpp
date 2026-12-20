@@ -706,11 +706,13 @@ void IecBus::stateToErrorTimeout() {
         ? static_cast<uint8_t>(static_cast<uint8_t>(_talkSubState) + 1)
         : 0;
     if (_isTalker) {
-        debugLogPrintf("[IEC TALK TIMEOUT] ch=%u substate=%u byte=%02X bit=%u",
+        debugLogPrintf("[IEC TALK TIMEOUT] ch=%u acked=%lu substate=%u byte=%02X bit=%u eoi=%u",
                        static_cast<unsigned>(_currentChannel),
+                       static_cast<unsigned long>(_talkBytesAcknowledged),
                        static_cast<unsigned>(_talkSubState),
                        static_cast<unsigned>(_txByte),
-                       static_cast<unsigned>(_txBitIndex));
+                       static_cast<unsigned>(_txBitIndex),
+                       static_cast<unsigned>(_txIsLastByte));
     }
     if (_queueOverflowError) {
         errorDetail |= 0x100; // High byte distinguishes interrupt-queue overflow.
@@ -1220,6 +1222,7 @@ bool IecBus::serviceTalkByteTransfer() {
             // Sample DATA only after the device has released its final data bit.
             if (!dataIsHigh) {
                 this->resetActivityTimer();
+                ++_talkBytesAcknowledged;
                 if (_txIsLastByte) {
                     // EOI byte acknowledged: talk transfer complete
                     releaseClk();
@@ -1248,6 +1251,7 @@ void IecBus::stateToTalkLoop() {
     _txByte       = 0;
     _txBitIndex   = 0;
     _txIsLastByte = false;
+    _talkBytesAcknowledged = 0;
 
     // 3. Enforce the Commodore IEC minimum Talk-Attention Turnaround delay (~80us)
     //    so the C64 sees CLK low before FETCH_NEXT_BYTE releases CLK for byte 0
